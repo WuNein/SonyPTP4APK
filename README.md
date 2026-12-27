@@ -52,6 +52,10 @@
 
 环境要求：**JDK 17**、**Android SDK 35**（`build-tools;35.0.0`、`platforms;android-35`）。
 
+可选加速：在 Android SDK 中安装 `ndk;27.3.13750724` 后，构建会自动包含 ARM64 NEON 转换库。该 APK 适用于 ARM64 手机。Android 13 及以上的兼容设备可直接将全范围 BT.709 的 10 位像素写入 P010 编码缓冲区。诊断日志中的 `NEON 204/204` 表示该照片所有分块均已加速。缺少该版本 NDK 时仍可构建纯 Java 版本。
+
+在支持 P010 的高通手机上，未旋转的 Sony A1 8640×5760、3×3 分块、全范围 SDR HEIF 可使用 HEVC 硬件解码。诊断日志中的 `config=P010` 表示已启用，随后由 NEON 处理颜色并送入 HEVC 编码器。其他布局、色彩配置或硬解失败时沿用系统图片解码。
+
 ```bash
 # 编译 Debug APK
 ./gradlew assembleDebug

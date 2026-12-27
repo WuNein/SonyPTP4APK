@@ -254,7 +254,35 @@ public final class ThumbnailLoader {
         opts.inSampleSize = sample;
         Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
         if (bmp == null) return null;
-        return stripSonyLetterbox(bmp);
+        return stripSonyLetterbox(fixSonyHifThumbnail(bmp, bytes));
+    }
+
+    // On affected decoders both Sony SHIF previews include encoded block padding.
+    // Inspect only the known padding bands, never crop an arbitrary dark scene.
+    public static Bitmap fixSonyHifThumbnail(Bitmap bmp, byte[] encoded) {
+        if (bmp == null || !SonyThumbPadding.isSonyHif(encoded)) return bmp;
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        int contentW, contentH;
+        if (w == 320 && h == 212) {
+            int[] tail = new int[320 * 37];
+            bmp.getPixels(tail, 0, 320, 0, 175, 320, 37);
+            if (!SonyThumbPadding.hasPadding(tail)) return bmp;
+            contentW = 320;
+            contentH = 176;
+        } else if (w == 1616 && h == 1080) {
+            // Sample columns at the right edge, excluding the bottom padding.
+            int[] columns = new int[48 * 128];
+            for (int col = 0; col < 48; col++) {
+                bmp.getPixels(columns, col * 128, 1, 1568 + col, 476, 1, 128);
+            }
+            if (!SonyThumbPadding.hasBand(columns, 128)) return bmp;
+            contentW = 1569;
+            contentH = 1072;
+        } else {
+            return bmp;
+        }
+        Bitmap content = Bitmap.createBitmap(bmp, 0, 0, contentW, contentH);
+        return Bitmap.createScaledBitmap(content, w, Math.round(w * 2f / 3f), true);
     }
 
     /**

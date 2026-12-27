@@ -502,6 +502,7 @@ public final class PtpTransport {
                         10_000);
                 dates = SonyRemoteProtocol.parseCapturedDateList(dateRaw);
             } catch (Exception err) {
+                if (!isConnected()) throw err;
                 if (slot == 1) {
                     log.warn("remote", "卡槽 1 读取日期列表失败：" + err.getMessage());
                 }
@@ -997,7 +998,7 @@ public final class PtpTransport {
                         cancelled,
                         45_000);
             } catch (Exception err) {
-                if (err instanceof CancelledException) {
+                if (err instanceof CancelledException || !isConnected()) {
                     throw err;
                 }
                 if (offset == 0 && chunkSize > PARTIAL_CHUNK_DEFAULT_BYTES) {
@@ -1690,8 +1691,22 @@ public final class PtpTransport {
                         result));
                 return result;
             } catch (Exception syncError) {
+                // No command reached the camera. A smaller data request cannot repair
+                // an unusable OUT endpoint. Let the UI reconnect and rescan for fresh IDs.
+                if (!input && asyncError instanceof UsbQueueException
+                        && sessionMode == SessionMode.SONY_REMOTE_TRANSFER && active == connection) {
+                    forceDisconnect("USB 命令提交失败，同步重试也失败：" + syncError.getMessage());
+                    throw new IOException("相机 USB 连接失效，请重新连接后重试", syncError);
+                }
+                asyncError.addSuppressed(syncError);
                 throw asyncError;
             }
+        }
+    }
+
+    private static final class UsbQueueException extends IOException {
+        UsbQueueException() {
+            super("无法提交异步 USB 请求。");
         }
     }
 
@@ -1727,7 +1742,7 @@ public final class PtpTransport {
                 throw new Exception("无法初始化异步 USB 请求。");
             }
             if (!request.queue(buffer)) {
-                throw new Exception("无法提交异步 USB 请求。");
+                throw new UsbQueueException();
             }
             queued = true;
             UsbRequest finished;

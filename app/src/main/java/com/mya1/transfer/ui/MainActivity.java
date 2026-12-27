@@ -42,6 +42,7 @@ import com.mya1.transfer.R;
 import com.mya1.transfer.databinding.ActivityMainBinding;
 import com.mya1.transfer.export.ImportedGalleryRepository;
 import com.mya1.transfer.ptp.CameraItem;
+import com.mya1.transfer.export.MediaStoreExporter;
 import com.mya1.transfer.ptp.PtpTransport;
 import com.mya1.transfer.ptp.SonyCameraProfiles;
 import com.mya1.transfer.ptp.SonyRemoteControl;
@@ -707,6 +708,7 @@ public final class MainActivity extends AppCompatActivity {
                 runOnUiThread(() -> {
                     usbBusy = false;
                     binding.cameraSwipeRefresh.setRefreshing(false);
+                    scheduleUsbAutoWatch(500L);
                     Snackbar.make(binding.rootCoordinator,
                             "刷新失败：" + err.getMessage(), Snackbar.LENGTH_LONG).show();
                 });
@@ -825,35 +827,48 @@ public final class MainActivity extends AppCompatActivity {
         List<CameraItem.GalleryEntry> selected = cameraAdapter.getSelectedEntries();
         if (selected.isEmpty()) return;
 
-        boolean hasPairs = false;
+        List<CameraItem.Photo> primary = new ArrayList<>();
+        List<CameraItem.Photo> raw = new ArrayList<>();
+        List<CameraItem.Photo> all = new ArrayList<>();
+        boolean hasHeif = false;
         for (CameraItem.GalleryEntry entry : selected) {
-            if (entry.isPaired()) {
-                hasPairs = true;
-                break;
+            primary.add(entry.primary);
+            all.add(entry.primary);
+            if (entry.primary.kind == CameraItem.MediaKind.HEIF) hasHeif = true;
+            if (entry.primary.kind == CameraItem.MediaKind.RAW) raw.add(entry.primary);
+            if (entry.companionRaw != null) {
+                raw.add(entry.companionRaw);
+                all.add(entry.companionRaw);
             }
         }
-
-        if (hasPairs) {
-            new MaterialAlertDialogBuilder(this)
-                    .setTitle("无损批量导出")
-                    .setMessage("已选照片中包含 RAW+HEIF/JPG 合拍，请选择导出方式（.HIF 将自动存为无损 .heif）：")
-                    .setPositiveButton("仅导出 HEIF / JPG", (d, w) -> runBatchExport(selected, false))
-                    .setNeutralButton("同时导出含 RAW", (d, w) -> runBatchExport(selected, true))
-                    .setNegativeButton("取消", null)
-                    .show();
-        } else {
-            runBatchExport(selected, false);
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        labels.add(primary.size() == all.size() ? "无损导入原片" : "无损导入 HEIF / JPG");
+        actions.add(() -> runBatchExport(primary, false));
+        if (!raw.isEmpty() && raw.size() < all.size()) {
+            labels.add("无损导入 RAW");
+            actions.add(() -> runBatchExport(raw, false));
         }
+        if (primary.size() != all.size()) {
+            labels.add("无损导入全部（含 RAW）");
+            actions.add(() -> runBatchExport(all, false));
+        }
+        if (hasHeif && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            labels.add("转存 10bit HEIC");
+            actions.add(() -> runBatchExport(primary, true));
+        }
+        if (actions.size() == 1) {
+            actions.get(0).run();
+            return;
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("批量导入方式")
+                .setItems(labels.toArray(new String[0]), (d, which) -> actions.get(which).run())
+                .setNegativeButton("取消", null)
+                .show();
     }
 
-    private void runBatchExport(List<CameraItem.GalleryEntry> entries, boolean includeCompanionRaw) {
-        List<CameraItem.Photo> queue = new ArrayList<>();
-        for (CameraItem.GalleryEntry entry : entries) {
-            queue.add(entry.primary);
-            if (includeCompanionRaw && entry.companionRaw != null) {
-                queue.add(entry.companionRaw);
-            }
-        }
+    private void runBatchExport(List<CameraItem.Photo> queue, boolean transcodeHeifTo10BitHeic) {
         if (queue.isEmpty()) return;
 
         View dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_export_progress, null);
@@ -863,7 +878,7 @@ public final class MainActivity extends AppCompatActivity {
 
         AtomicBoolean cancelled = new AtomicBoolean(false);
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
-                .setTitle("正在无损导出至相册")
+                .setTitle(transcodeHeifTo10BitHeic ? "正在转存 10-bit HEIC 至相册" : "正在无损导出至相册")
                 .setView(dialogView)
                 .setCancelable(false)
                 .setNegativeButton("取消", (d, w) -> cancelled.set(true))
@@ -876,43 +891,82 @@ public final class MainActivity extends AppCompatActivity {
             long batchStartNs = System.nanoTime();
             long batchBytes = 0L;
 
-            for (int i = 0; i < queue.size(); i++) {
-                if (cancelled.get()) break;
-                CameraItem.Photo photo = queue.get(i);
-                int index = i + 1;
-                long fileStartBytes = batchBytes;
-                runOnUiThread(() -> {
-                    txtFile.setText(photo.filename + " → " + photo.exportFilename());
-                    progressBar.setProgress(0);
-                    txtDetail.setText(String.format(Locale.US, "第 %d / %d 个 · 准备传输…", index, queue.size()));
-                });
+            try (MediaStoreExporter.HeicBatch batch = app.getMediaStoreExporter().new HeicBatch(cancelled)) {
+                for (int i = 0; i < queue.size(); i++) {
+                    if (cancelled.get()) break;
+                    CameraItem.Photo photo = queue.get(i);
+                    int index = i + 1;
+                    long fileStartBytes = batchBytes;
+                    boolean convertThis = transcodeHeifTo10BitHeic && photo.kind == CameraItem.MediaKind.HEIF;
+                    runOnUiThread(() -> {
+                        txtFile.setText(photo.filename + " → "
+                                + (convertThis ? "10bit HEIC" : photo.exportFilename()));
+                        progressBar.setProgress(0);
+                        txtDetail.setText(String.format(Locale.US, "第 %d / %d 个 · 正在读取原片…", index, queue.size()));
+                    });
 
-                try {
-                    app.getMediaStoreExporter().exportPhotoLossless(
-                            photo,
-                            (written, total) -> {
-                                double elapsedSec = Math.max(0.05, (System.nanoTime() - batchStartNs) / 1_000_000_000.0);
-                                double speedMb = ((fileStartBytes + written) / (1024.0 * 1024.0)) / elapsedSec;
-                                int pct = total > 0 ? (int) Math.min(100, (written * 100L) / total) : 0;
-                                runOnUiThread(() -> {
-                                    progressBar.setProgress(pct);
-                                    txtDetail.setText(String.format(
-                                            Locale.US,
-                                            "第 %d / %d 个 · %d%% · %.1f MB/s",
-                                            index, queue.size(), pct, speedMb));
-                                });
-                            },
-                            cancelled);
-                    batchBytes += photo.sizeBytes;
-                    exported++;
-                } catch (PtpTransport.CancelledException ce) {
-                    break;
-                } catch (Exception err) {
-                    failed++;
-                    app.getDiagnosticLog().error("export", photo.filename + " 导出失败：" + err.getMessage());
+                    try {
+                        if (convertThis) {
+                            CameraItem.Photo next = index < queue.size() ? queue.get(index) : null;
+                            if (next != null && next.kind != CameraItem.MediaKind.HEIF) next = null;
+                            batch.export(
+                                    photo,
+                                    app.getPreviewDiskCache().getFile(photo.uniqueFileKey(), ".heif"),
+                                    next,
+                                    next == null ? null : app.getPreviewDiskCache().getFile(next.uniqueFileKey(), ".heif"),
+                                    (written, total) -> {
+                                        int pct = total > 0 ? (int) Math.min(50, (written * 50L) / total) : 0;
+                                        runOnUiThread(() -> {
+                                            progressBar.setProgress(pct);
+                                            txtDetail.setText(String.format(
+                                                    Locale.US, "第 %d / %d 个 · 拉取原片 %d%%",
+                                                    index, queue.size(), pct * 2));
+                                        });
+                                    },
+                                    (doneTiles, totalTiles) -> {
+                                        if (doneTiles != totalTiles && doneTiles % 8 != 0) return;
+                                        int pct = totalTiles > 0 ? 50 + (doneTiles * 50) / totalTiles : 50;
+                                        runOnUiThread(() -> {
+                                            progressBar.setProgress(pct);
+                                            String stage = totalTiles == 0 ? "正在解码原片…"
+                                                    : doneTiles == totalTiles ? "正在保存到相册…"
+                                                    : "正在编码 HEIC " + doneTiles * 100 / totalTiles + "%";
+                                            txtDetail.setText(String.format(Locale.US, "第 %d / %d 个 · %s",
+                                                    index, queue.size(), stage));
+                                        });
+                                    });
+                        } else {
+                            app.getMediaStoreExporter().exportPhotoLossless(
+                                    photo,
+                                    (written, total) -> {
+                                        double elapsedSec = Math.max(0.05, (System.nanoTime() - batchStartNs) / 1_000_000_000.0);
+                                        double speedMb = ((fileStartBytes + written) / (1024.0 * 1024.0)) / elapsedSec;
+                                        int pct = total > 0 ? (int) Math.min(100, (written * 100L) / total) : 0;
+                                        runOnUiThread(() -> {
+                                            progressBar.setProgress(pct);
+                                            txtDetail.setText(String.format(
+                                                    Locale.US,
+                                                    "第 %d / %d 个 · %d%% · %.1f MB/s",
+                                                    index, queue.size(), pct, speedMb));
+                                        });
+                                    },
+                                    cancelled);
+                        }
+                        batchBytes += photo.sizeBytes;
+                        exported++;
+                    } catch (PtpTransport.CancelledException ce) {
+                        break;
+                    } catch (Exception err) {
+                        if (cancelled.get()) break;
+                        failed++;
+                        app.getDiagnosticLog().error("export", photo.filename + " 导出失败：" + err.getMessage());
+                        if (!app.getPtpTransport().isConnected()) break;
+                    }
                 }
             }
-
+            double elapsedSeconds = (System.nanoTime() - batchStartNs) / 1e9;
+            app.getDiagnosticLog().info("export", String.format(Locale.US, "批量完成 %d 张，耗时 %.2fs",
+                    exported, elapsedSeconds));
             app.getThumbnailLoader().setPaused(false);
             int finalExported = exported;
             int finalFailed = failed;
@@ -923,13 +977,16 @@ public final class MainActivity extends AppCompatActivity {
                 cameraAdapter.setSelectionMode(false);
                 cameraAdapter.notifyDataSetChanged();
                 String msg;
-                if (wasCancelled) {
+                if (finalFailed > 0 && !app.getPtpTransport().isConnected()) {
+                    msg = "USB 连接中断，已完成 " + finalExported + " 个，正在重新连接…";
+                    scheduleUsbAutoWatch(500L);
+                } else if (wasCancelled) {
                     msg = String.format(Locale.US, "已取消导出（已完成 %d 个）", finalExported);
                 } else if (finalFailed > 0) {
                     msg = String.format(Locale.US, "完成 %d 个，失败 %d 个（可在诊断日志查看详情）",
                             finalExported, finalFailed);
                 } else {
-                    msg = String.format(Locale.US, "已无损导出 %d 个文件至 Pictures/MyA1", finalExported);
+                    msg = String.format(Locale.US, "已保存 %d 个文件至 Pictures/MyA1，耗时 %.1f 秒", finalExported, elapsedSeconds);
                 }
                 Snackbar.make(binding.rootCoordinator, msg, Snackbar.LENGTH_LONG).show();
             });

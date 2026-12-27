@@ -22,6 +22,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.mya1.transfer.MyA1Application;
+import com.mya1.transfer.cache.ThumbnailLoader;
 import com.mya1.transfer.R;
 import com.mya1.transfer.databinding.ActivityPhotoViewerBinding;
 import com.mya1.transfer.export.ImportedGalleryRepository;
@@ -484,6 +485,12 @@ public final class PhotoViewerActivity extends AppCompatActivity {
         binding.btnViewerExport.setVisibility(View.GONE);
         binding.btnViewerShare.setOnClickListener(v -> shareCurrentPhoto());
 
+        if (CameraItem.MediaKind.HEIF.name().equals(kindName) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            binding.btnViewerExport.setVisibility(View.VISIBLE);
+            binding.btnViewerExport.setText("转存 10bit HEIC");
+            binding.btnViewerExport.setOnClickListener(v -> transcodeLocalHeifTo10BitHeic(name));
+        }
+
         if (CameraItem.MediaKind.VIDEO.name().equals(kindName)) {
             binding.btnViewerExport.setVisibility(View.VISIBLE);
             binding.btnViewerExport.setText("播放视频");
@@ -534,18 +541,129 @@ public final class PhotoViewerActivity extends AppCompatActivity {
 
     private void triggerCameraExport() {
         if (primaryPhoto == null) return;
-        if (companionRawPhoto != null) {
-            new MaterialAlertDialogBuilder(this)
-                    .setTitle("无损导出")
-                    .setMessage("该照片包含合拍文件：" + primaryPhoto.exportFilename()
-                            + " 与 " + companionRawPhoto.filename)
-                    .setPositiveButton("同时导出 HEIF + RAW", (d, w) -> exportPhotos(primaryPhoto, companionRawPhoto))
-                    .setNeutralButton("仅导出 " + primaryPhoto.kind.shortLabel, (d, w) -> exportPhotos(primaryPhoto))
-                    .setNegativeButton("取消", null)
-                    .show();
-        } else {
-            exportPhotos(primaryPhoto);
+        CameraItem.Photo photo = primaryPhoto;
+        CameraItem.Photo raw = companionRawPhoto;
+        boolean heic = photo.kind == CameraItem.MediaKind.HEIF && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P;
+        if (!heic && raw == null) {
+            exportPhotos(photo);
+            return;
         }
+        List<String> labels = new java.util.ArrayList<>();
+        List<Runnable> actions = new java.util.ArrayList<>();
+        labels.add("无损导入 " + photo.kind.shortLabel);
+        actions.add(() -> exportPhotos(photo));
+        if (raw != null) {
+            labels.add("无损导入 RAW");
+            actions.add(() -> exportPhotos(raw));
+            labels.add("无损导入 " + photo.kind.shortLabel + " + RAW");
+            actions.add(() -> exportPhotos(photo, raw));
+        }
+        if (heic) {
+            labels.add("转存 10bit HEIC");
+            actions.add(() -> transcodeCameraHeifTo10BitHeic(photo));
+        }
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("导入方式")
+                .setItems(labels.toArray(new String[0]), (d, which) -> actions.get(which).run())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showHeicProgress(int done, int total) {
+        String text = total == 0 ? "正在解码原片…" : done == total ? "正在保存到相册…"
+                : "正在编码 HEIC " + done * 100 / total + "%";
+        runOnUiThread(() -> binding.txtViewerLoading.setText(text));
+    }
+
+    private void transcodeCameraHeifTo10BitHeic(CameraItem.Photo photo) {
+        binding.btnViewerExport.setEnabled(false);
+        binding.loadingCard.setVisibility(View.VISIBLE);
+        binding.txtViewerLoading.setText("正在读取原片…");
+        AtomicBoolean cancel = new AtomicBoolean(false);
+        long started = android.os.SystemClock.elapsedRealtime();
+
+        usbLoadExecutor.execute(() -> {
+            app.getThumbnailLoader().setPaused(true);
+            try {
+                com.mya1.transfer.export.MediaStoreExporter.HeicExportResult res =
+                        app.getMediaStoreExporter().exportCameraPhotoAsGallery10BitHeic(
+                                photo,
+                                app.getPreviewDiskCache().getFile(photo.uniqueFileKey(), ".heif"),
+                                (done, total) -> {
+                                    if (total > 0) {
+                                        int pct = (int) Math.min(100, (done * 100L) / total);
+                                        runOnUiThread(() -> binding.txtViewerLoading.setText(
+                                                "拉取原片 " + pct + "%…"));
+                                    }
+                                },
+                                this::showHeicProgress,
+                                cancel);
+                runOnUiThread(() -> {
+                    binding.loadingCard.setVisibility(View.GONE);
+                    binding.btnViewerExport.setEnabled(true);
+                    Toast.makeText(
+                            this,
+                            String.format(Locale.US,
+                                    "已保存 %s（%dx%d · %s · %.1fs）",
+                                    res.displayName,
+                                    res.transcode.width,
+                                    res.transcode.height,
+                                    res.transcode.is10Bit ? "10-bit HEIC" : "8-bit HEIC",
+                                    (android.os.SystemClock.elapsedRealtime() - started) / 1000.0),
+                            Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception err) {
+                app.getDiagnosticLog().error("heic10", "转码失败：" + err.getMessage());
+                runOnUiThread(() -> {
+                    binding.loadingCard.setVisibility(View.GONE);
+                    binding.btnViewerExport.setEnabled(true);
+                    Toast.makeText(this, "10-bit HEIC 转码失败：" + err.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                app.getThumbnailLoader().setPaused(false);
+            }
+        });
+    }
+
+    private void transcodeLocalHeifTo10BitHeic(String displayName) {
+        if (localUri == null) return;
+        binding.btnViewerExport.setEnabled(false);
+        binding.loadingCard.setVisibility(View.VISIBLE);
+        binding.txtViewerLoading.setText("正在读取原片…");
+        AtomicBoolean cancel = new AtomicBoolean(false);
+
+        long started = android.os.SystemClock.elapsedRealtime();
+        decodeExecutor.execute(() -> {
+            try {
+                com.mya1.transfer.export.MediaStoreExporter.HeicExportResult res =
+                        app.getMediaStoreExporter().exportLocalUriAsGallery10BitHeic(
+                                localUri,
+                                displayName,
+                                this::showHeicProgress,
+                                cancel);
+                runOnUiThread(() -> {
+                    binding.loadingCard.setVisibility(View.GONE);
+                    binding.btnViewerExport.setEnabled(true);
+                    Toast.makeText(
+                            this,
+                            String.format(Locale.US,
+                                    "已保存 %s（%dx%d · %s · %.1fs）",
+                                    res.displayName,
+                                    res.transcode.width,
+                                    res.transcode.height,
+                                    res.transcode.is10Bit ? "10-bit HEIC" : "8-bit HEIC",
+                                    (android.os.SystemClock.elapsedRealtime() - started) / 1000.0),
+                            Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception err) {
+                app.getDiagnosticLog().error("heic10", "本地转码失败：" + err.getMessage());
+                runOnUiThread(() -> {
+                    binding.loadingCard.setVisibility(View.GONE);
+                    binding.btnViewerExport.setEnabled(true);
+                    Toast.makeText(this, "10-bit HEIC 转码失败：" + err.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            }
+        });
     }
 
     private void exportPhotos(CameraItem.Photo... photos) {
@@ -647,12 +765,17 @@ public final class PhotoViewerActivity extends AppCompatActivity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 ImageDecoder.Source src = ImageDecoder.createSource(ByteBuffer.wrap(bytes));
-                return ImageDecoder.decodeBitmap(src, (decoder, info, s) ->
-                        decoder.setAllocator(ImageDecoder.ALLOCATOR_DEFAULT));
+                Bitmap preview = ImageDecoder.decodeBitmap(src, (decoder, info, s) -> {
+                    int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                    if ((w == 320 && h == 212) || (w == 1616 && h == 1080)) {
+                        decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                    }
+                });
+                return ThumbnailLoader.fixSonyHifThumbnail(preview, bytes);
             } catch (Exception ignored) {
             }
         }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+        return ThumbnailLoader.fixSonyHifThumbnail(BitmapFactory.decodeByteArray(bytes, 0, bytes.length), bytes);
     }
 
     /**
