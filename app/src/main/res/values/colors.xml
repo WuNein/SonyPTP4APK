@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="md_theme_primary">#B85D00</color>
+    <color name="md_theme_onPrimary">#FFFFFF</color>
+    <color name="md_theme_primaryContainer">#FFDCC2</color>
+    <color name="md_theme_onPrimaryContainer">#3A1900</color>
+
+    <color name="md_theme_secondary">#6F5B49</color>
+    <color name="md_theme_onSecondary">#FFFFFF</color>
+    <color name="md_theme_secondaryContainer">#F9DFC8</color>
+    <color name="md_theme_onSecondaryContainer">#27190B</color>
+
+    <color name="md_theme_tertiary">#52643E</color>
+    <color name="md_theme_onTertiary">#FFFFFF</color>
+    <color name="md_theme_tertiaryContainer">#D5EABB</color>
+    <color name="md_theme_onTertiaryContainer">#111F04</color>
+
+    <color name="md_theme_surface">#FFF8F5</color>
+    <color name="md_theme_onSurface">#201A16</color>
+    <color name="md_theme_surfaceVariant">#F2DFD1</color>
+    <color name="md_theme_onSurfaceVariant">#51443B</color>
+    <color name="md_theme_outline">#837469</color>
+
+    <color name="badge_heif_bg">#D95D00</color>
+    <color name="badge_raw_bg">#3949AB</color>
+    <color name="badge_pair_bg">#00796B</color>
+    <color name="badge_jpg_bg">#546E7A</color>
+    <color name="badge_video_bg">#7B1FA2</color>
+    <color name="badge_exported_bg">#2E7D32</color>
+    <color name="viewer_scrim">#99000000</color>
+    <color name="ic_launcher_bg">#1B1B1F</color>
+</resources>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Sony Corporation (0x054c = 1356): A1, A1 II, A9 III, A7 series, etc. -->
+    <usb-device vendor-id="1356" />
+    <!-- Sony Still Image / MTP interface -->
+    <usb-device vendor-id="1356" class="6" subclass="1" protocol="1" />
+    <!-- Generic PTP / Still Image camera fallback -->
+    <usb-device class="6" subclass="1" protocol="1" />
+</resources>

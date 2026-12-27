@@ -1,0 +1,31 @@
+# Local toolchains & personal draft notes
+.toolchains/
+target.md
+
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Signing keys & local secrets
+*.keystore
+*.jks
+*.p12
+*.pem
+keystore.properties
+
+# IDE, logs & OS files
+*.iml
+.idea/
+.cxx/
+.externalNativeBuild/
+.kotlin/
+captures/
+*.log
+.DS_Store
+Thumbs.db

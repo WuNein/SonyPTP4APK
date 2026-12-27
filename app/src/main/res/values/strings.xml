@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MyA1</string>
+    <string name="nav_camera">相机卡</string>
+    <string name="nav_remote">遥控取景</string>
+    <string name="nav_imported">已导入</string>
+
+    <string name="status_disconnected">未连接相机</string>
+    <string name="status_connecting">正在连接 USB…</string>
+    <string name="status_scanning">正在读取存储卡…</string>
+
+    <string name="empty_title">连接 Sony A1 导图</string>
+    <string name="empty_subtitle">纯本地 USB 直连（支持遥控拍摄与 MTP），无登录无云端，原样无损导出 10-bit HEIF (.heif) 与 RAW</string>
+    <string name="empty_steps">1. 相机菜单 → 网络/传输 → USB 连接模式 → 推荐选「遥控拍摄 (PC Remote)」（秒扫双卡槽且不锁机身），也兼容「图像传输 (MTP)」\n2. 使用 Type-C 数据线连接手机与相机并开机\n3. 点击下方按钮授权连接（插线时也会自动识别）</string>
+    <string name="action_connect">连接 USB 相机</string>
+    <string name="action_disconnect">断开连接</string>
+    <string name="action_refresh">刷新列表</string>
+    <string name="action_diagnostics">USB 诊断与缓存</string>
+    <string name="action_select_mode">多选</string>
+    <string name="action_select_all">全选</string>
+    <string name="action_select_heif">仅选 HEIF</string>
+    <string name="action_cancel_select">取消</string>
+    <string name="action_export_selected">无损导出 (%d)</string>
+    <string name="action_export_one">无损导出到相册</string>
+    <string name="action_share">分享 / 外部打开</string>
+    <string name="action_clear_cache">清空缩略图缓存</string>
+    <string name="action_copy_logs">复制诊断日志</string>
+
+    <string name="filter_all">全部</string>
+    <string name="filter_heif">HEIF (.HIF)</string>
+    <string name="filter_raw">RAW (.ARW)</string>
+    <string name="filter_jpeg">JPEG</string>
+    <string name="filter_video">视频</string>
+    <string name="filter_group_pairs">合并 RAW+HEIF</string>
+
+    <string name="imported_empty_title">暂无已导入照片</string>
+    <string name="imported_empty_subtitle">从相机卡无损导出的 .heif / .jpg / .arw 会保存在相册 Pictures/MyA1 目录</string>
+
+    <string name="viewer_loading_full">正在通过 USB 流式拉取原图…</string>
+    <string name="viewer_heif_422_fallback">当前手机硬件解码器不支持直接渲染 10-bit 4:2:2 HEIF，已显示内嵌预览图。原文件完整无损，点击下方按钮仍可直接无损导出为 .heif。</string>
+    <string name="viewer_raw_preview_notice">RAW 文件预览显示内嵌缩略图；导出将无损保留完整 .ARW 原始文件。</string>
+</resources>
