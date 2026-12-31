@@ -727,14 +727,22 @@ public final class PtpTransport {
     }
 
     /** Fetch a Live View JPEG frame in Sony PC Remote mode (handle 0xFFFFC002). */
-    public synchronized byte[] fetchLiveViewFrame() throws Exception {
+    public byte[] fetchLiveViewFrame() throws Exception {
+        var jpeg = fetchLiveViewFrame(new LiveViewBuffer());
+        return jpeg == null ? null : Arrays.copyOfRange(jpeg.data(),jpeg.offset(),jpeg.offset()+jpeg.length());
+    }
+
+    /** Returns a borrowed slice. Do not write to target until the decoder has finished. */
+    public synchronized SonyRemoteControl.JpegSlice fetchLiveViewFrame(LiveViewBuffer target) throws Exception {
         ensureConnected();
         if (sessionMode != SessionMode.SONY_REMOTE_TRANSFER
                 && sessionMode != SessionMode.SONY_REMOTE_LEGACY) {
             throw new Exception("实时取景需要在 Sony「遥控拍摄 (PC Remote)」模式下使用。");
         }
-        byte[] raw = transactToBytes(OP_GET_OBJECT, new long[]{SonyRemoteControl.LIVE_VIEW_HANDLE}, 6_000);
-        return SonyRemoteControl.extractLiveViewJpeg(raw);
+        target.reset();
+        transactToStream(OP_GET_OBJECT, new long[]{SonyRemoteControl.LIVE_VIEW_HANDLE},
+                null, target, null, null, 6_000);
+        return target.jpeg();
     }
 
     /** Reads Sony extended camera properties (Aperture, Shutter, ISO, EV, Focus, Battery, Rec). */
@@ -870,15 +878,23 @@ public final class PtpTransport {
             }
         }
 
-        // Also try 0xD2DC via 0x9207 if primary was 0xD2E4 (so Spot frame moves if camera allows both)
+        // Preserve the existing spot AF hold. Always attempt release on interruption.
         if (placed && primaryCtrl == SonyRemoteControl.CTRL_AF_AREA_POSITION) {
+            byte[] press = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, 2L);
+            byte[] release = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, 1L);
             try {
-                byte[] press = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, 2L);
-                byte[] release = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, 1L);
                 transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{SonyRemoteControl.CTRL_SHUTTER_S1}, press, 4_000);
                 Thread.sleep(220);
-                transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{SonyRemoteControl.CTRL_SHUTTER_S1}, release, 3_000);
+            } catch (InterruptedException interrupted) {
+                throw interrupted;
             } catch (Exception ignored) {
+                // Touch positioning already succeeded. The half-press is best effort.
+            } finally {
+                try {
+                    transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{SonyRemoteControl.CTRL_SHUTTER_S1}, release, 3_000);
+                } catch (Exception err) {
+                    log.warn("remote", "触屏选点后释放半按失败：" + err.getMessage());
+                }
             }
         }
 
@@ -1421,13 +1437,16 @@ public final class PtpTransport {
             TransferProgress progress,
             AtomicBoolean cancelled,
             int timeout) throws Exception {
-        byte[] buffer = new byte[USB_BULK_CHUNK_BYTES];
+        LiveViewBuffer live = outputStream instanceof LiveViewBuffer lv ? lv : null;
+        // PTP transactions are serialized. A response has no data stream, so it can
+        // reuse the transfer scratch array without touching the frame being decoded.
+        byte[] buffer = live != null ? live.firstChunk() : reusableTransferArray;
         int received = 0;
         boolean recovered = false;
         int zlpRetries = 0;
 
         while (received < 12) {
-            int requested = buffer.length - received;
+            int requested = USB_BULK_CHUNK_BYTES - received;
             int count = readChunkWithRecovery(buffer, received, requested, timeout, recovered, zlpRetries < 2);
             if (count == 0) {
                 // USB Zero-Length Packet (ZLP) after an exact maxPacketSize-aligned container
@@ -1454,8 +1473,13 @@ public final class PtpTransport {
         long payloadTotal = total - 12L;
         long payloadWritten = 0L;
         int initialPayload = (int) Math.min(received - 12, payloadTotal);
+        if (live != null) {
+            live.acceptFirstChunk(initialPayload);
+            // A split container must not overwrite its own first chunk.
+            buffer = reusableTransferArray;
+        }
         if (initialPayload > 0) {
-            if (outputStream != null) {
+            if (live == null && outputStream != null) {
                 outputStream.write(buffer, 12, initialPayload);
             }
             payloadWritten += initialPayload;

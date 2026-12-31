@@ -143,37 +143,39 @@ public final class SonyRemoteControl {
      * Extracts the embedded JPEG image bytes from Sony's 0xFFFFC002 Live View payload.
      */
     public static byte[] extractLiveViewJpeg(byte[] payload) {
-        if (payload == null || payload.length < 16) return null;
-        if ((payload[0] & 0xFF) == 0xFF && (payload[1] & 0xFF) == 0xD8) {
-            return payload;
-        }
-        // Standard Sony Live View header: [uint32 LE jpegOffset][uint32 LE jpegSize]
-        ByteBuffer hdr = ByteBuffer.wrap(payload, 0, 8).order(ByteOrder.LITTLE_ENDIAN);
-        int offset = hdr.getInt();
-        int size = hdr.getInt();
-        if (offset >= 8 && size > 64 && offset + size <= payload.length
-                && (payload[offset] & 0xFF) == 0xFF && (payload[offset + 1] & 0xFF) == 0xD8) {
-            return Arrays.copyOfRange(payload, offset, offset + size);
-        }
-        // Fallback: scan for JPEG SOI (FF D8 FF) and trailing EOI (FF D9)
-        int start = -1;
-        for (int i = 0; i < payload.length - 3; i++) {
-            if ((payload[i] & 0xFF) == 0xFF
-                    && (payload[i + 1] & 0xFF) == 0xD8
-                    && (payload[i + 2] & 0xFF) == 0xFF) {
-                start = i;
-                break;
+        if (payload == null) return null;
+        JpegSlice jpeg = findJpeg(payload, 0, payload.length);
+        if (jpeg == null) return null;
+        if (jpeg.length == payload.length) return payload;
+        return Arrays.copyOfRange(payload, jpeg.offset, jpeg.offset + jpeg.length);
+    }
+
+    /** Valid until the owner recycles the corresponding LiveViewBuffer. */
+    public record JpegSlice(byte[] data, int offset, int length) {}
+
+    static JpegSlice findJpeg(byte[] data, int base, int length) {
+        if (length < 16 || base < 0 || base > data.length - length) return null;
+        int end = base + length;
+        if (data[base] == (byte)0xff && data[base+1] == (byte)0xd8)
+            return new JpegSlice(data,base,length);
+
+        ByteBuffer hdr = ByteBuffer.wrap(data, base, 8).order(ByteOrder.LITTLE_ENDIAN);
+        int offset = hdr.getInt(), size = hdr.getInt();
+        // Subtract before comparing, so malformed offsets cannot overflow.
+        if (offset >= 8 && size > 64 && offset <= length - size
+                && data[base+offset] == (byte)0xff && data[base+offset+1] == (byte)0xd8)
+            return new JpegSlice(data, base+offset, size);
+
+        // Scan only bytes received this transaction, never an old frame in spare capacity.
+        for (int i=base; i<end-3; i++) {
+            if (data[i] != (byte)0xff || data[i+1] != (byte)0xd8 || data[i+2] != (byte)0xff) continue;
+            for (int j=end-2; j>i+2; j--) {
+                if (data[j] == (byte)0xff && data[j+1] == (byte)0xd9)
+                    return new JpegSlice(data,i,j+2-i);
             }
+            return new JpegSlice(data,i,end-i);
         }
-        if (start < 0) return null;
-        int end = payload.length;
-        for (int i = payload.length - 2; i > start + 2; i--) {
-            if ((payload[i] & 0xFF) == 0xFF && (payload[i + 1] & 0xFF) == 0xD9) {
-                end = i + 2;
-                break;
-            }
-        }
-        return Arrays.copyOfRange(payload, start, end);
+        return null;
     }
 
     /**

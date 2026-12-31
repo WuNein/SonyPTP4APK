@@ -46,6 +46,7 @@ import com.mya1.transfer.export.MediaStoreExporter;
 import com.mya1.transfer.ptp.PtpTransport;
 import com.mya1.transfer.ptp.SonyCameraProfiles;
 import com.mya1.transfer.ptp.SonyRemoteControl;
+import com.mya1.transfer.ptp.LiveViewBuffer;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -266,6 +267,7 @@ public final class MainActivity extends AppCompatActivity {
 
     private void setupToolbar() {
         binding.topAppBar.setOnMenuItemClickListener(this::onToolbarMenuClicked);
+        AiPreview.addVideoTest(this, binding.btnConnectCamera);
         if (binding.btnLandSelect != null) {
             binding.btnLandSelect.setOnClickListener(v -> toggleSelectionMode());
         }
@@ -429,6 +431,7 @@ public final class MainActivity extends AppCompatActivity {
     }
 
     private void liveViewLoop() {
+        LiveViewBuffer target = new LiveViewBuffer();
         long lastHudMs = 0L;
         long fpsWindowStart = System.currentTimeMillis();
         int fpsFrames = 0;
@@ -456,9 +459,9 @@ public final class MainActivity extends AppCompatActivity {
             if (!liveViewActive) break;
 
             try {
-                byte[] jpeg = app.getPtpTransport().fetchLiveViewFrame();
-                if (jpeg != null && jpeg.length > 0 && liveViewActive) {
-                    Bitmap frame = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+                var jpeg = app.getPtpTransport().fetchLiveViewFrame(target);
+                if (jpeg != null && liveViewActive) {
+                    Bitmap frame = BitmapFactory.decodeByteArray(jpeg.data(), jpeg.offset(), jpeg.length());
                     if (frame != null && liveViewActive) {
                         fpsFrames++;
                         long dt = System.currentTimeMillis() - fpsWindowStart;

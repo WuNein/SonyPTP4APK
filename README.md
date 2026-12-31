@@ -1,4 +1,5 @@
 # MyA1
+[骁龙 8 Elite 可选版 · YOLO26 / YOLOE-26 NPU 自检、视频追踪与取景叠加](NPU.md)
 
 纯原生 Java 17 + **Material Design 3** (Dynamic Color) 安卓工具，专为 **Sony A1 (`ILCE-1`)** 等索尼微单打造：通过 USB-C 直连实现 **10-bit HEIF (`.HIF` → `.heif`) / RAW (`.ARW`) / 视频高速无损导图** 与 **PC Remote 全屏实时取景遥控**。
 

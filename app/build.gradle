@@ -76,6 +76,30 @@ if (p010Ndk.isDirectory()) {
     def platform = host.contains("windows") ? "windows" : (host.contains("mac") ? "darwin" : "linux")
     def compiler = new File(p010Ndk, "toolchains/llvm/prebuilt/" + platform + "-x86_64/bin/clang" +
             (platform == "windows" ? ".exe" : ""))
+    if (providers.gradleProperty("npu").orNull == "true") {
+        def source = file("src/npu/cpp/yolo.c")
+        def libs = layout.buildDirectory.dir("generated/yolo")
+        def library = libs.get().file("arm64-v8a/libmya1yolo.so").asFile
+        def jpegSource = file("src/npu/cpp/live_jpeg.c")
+        def jpeg = rootProject.file(".npu/jpeg/build/libjpeg.a")
+        def compileYolo = tasks.register("compileYolo", Exec) {
+            inputs.files(source, jpegSource)
+            inputs.property("nativeJpeg", jpeg.isFile())
+            if (jpeg.isFile()) inputs.files(jpeg,rootProject.file(".npu/jpeg/build/jconfig.h"),
+                    rootProject.file(".npu/jpeg/libjpeg-turbo-3.2.2/src/jpeglib.h"))
+            outputs.file(library)
+            doFirst { library.parentFile.mkdirs() }
+            commandLine compiler, "--target=aarch64-linux-android31", "-O3", "-fPIC", "-shared",
+                    "-Wall", "-Werror", "-Wl,-z,max-page-size=16384", "-Wl,-soname,libmya1yolo.so",
+                    source, jpegSource
+            if (jpeg.isFile()) args "-DMYA1_JPEG", "-I"+jpeg.parent,
+                    "-I"+rootProject.file(".npu/jpeg/libjpeg-turbo-3.2.2/src"),
+                    jpeg, "-Wl,--exclude-libs,ALL", "-Wl,--gc-sections", "-lm"
+            args "-ljnigraphics", "-Wl,--no-undefined", "-o", library
+        }
+        android.sourceSets.main.jniLibs.srcDir(libs)
+        tasks.named("preBuild").configure { dependsOn(compileYolo) }
+    }
     def source = file("src/main/cpp/p010.c")
     def libs = layout.buildDirectory.dir("generated/p010")
     def library = libs.get().file("arm64-v8a/libmya1p010.so").asFile
@@ -89,4 +113,43 @@ if (p010Ndk.isDirectory()) {
     }
     android.sourceSets.main.jniLibs.srcDir(libs)
     tasks.named("preBuild").configure { dependsOn(compileP010) }
+}
+
+// Optional Snapdragon 8 Elite build. Keep the ordinary APK free of QNN libraries.
+def npu = providers.gradleProperty("npu").orNull == "true"
+android.sourceSets.main.java.srcDir(npu ? "src/npu/java" : "src/plain/java")
+if (npu) {
+    if (!p010Ndk.isDirectory()) throw new GradleException("NPU build requires NDK 27.3.13750724")
+    android {
+        defaultConfig {
+            minSdk 31
+            applicationIdSuffix ".npu"
+            ndk { abiFilters "arm64-v8a" }
+        }
+        sourceSets.main.assets.srcDir("src/npu/assets")
+        androidResources { noCompress += ["onnx"] }
+        sourceSets.test.java.srcDir("src/npuTest/java")
+        packagingOptions {
+            jniLibs {
+                useLegacyPackaging = true
+                keepDebugSymbols += ["**/libQnn*Skel.so"]
+                excludes += ["**/libQnnDsp*.so", "**/libQnnGpu.so", "**/libQnnHtpV6*.so", "**/libQnnHtpV73*.so", "**/libQnnHtpV75*.so", "**/libQnnHtpV8*.so"]
+            }
+        }
+    }
+    dependencies {
+        implementation "com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0"
+        implementation "com.qualcomm.qti:qnn-runtime:2.53.0"
+    }
+}
+
+if (npu) {
+    def models = ["yolo26n_qnn","head","head_s","center_s","head_m","yolo26s_qnn","lite4","yoloe26s_qnn","yoloe26s_text"].collect { file("src/npu/assets/${it}.onnx") }
+    tasks.named("preBuild").configure {
+        doFirst {
+            if (!models.every { it.isFile() } || !file("src/npu/assets/clip_bpe.bin").isFile()) {
+                throw new GradleException("Missing HTP v79 model or YOLOE assets. Run tools/export_npu.py and tools/export_yoloe.py first.")
+            }
+        }
+    }
 }

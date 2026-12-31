@@ -30,6 +30,7 @@ public final class FocusReticleView extends View {
     }
 
     public void showFocusPoint(float viewX, float viewY, boolean locked) {
+        animate().cancel();
         this.focusX = viewX;
         this.focusY = viewY;
         this.confirmed = locked;
@@ -43,6 +44,7 @@ public final class FocusReticleView extends View {
 
     public void clearFocusPoint() {
         removeCallbacks(fadeOutRunnable);
+        animate().cancel();
         this.focusX = -1f;
         this.focusY = -1f;
         invalidate();

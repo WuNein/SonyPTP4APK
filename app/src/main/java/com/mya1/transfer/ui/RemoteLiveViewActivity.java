@@ -9,6 +9,9 @@ import android.graphics.Matrix;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
+import android.os.SystemClock;
+import java.util.concurrent.atomic.AtomicReference;
+import com.mya1.transfer.ptp.LiveViewBuffer;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
@@ -27,7 +30,6 @@ import com.mya1.transfer.databinding.ActivityRemoteLiveViewBinding;
 import com.mya1.transfer.ptp.SonyRemoteControl;
 
 import java.util.Locale;
-import java.util.concurrent.ConcurrentLinkedQueue;
 
 /**
  * Fullscreen Landscape Sony A1 Live View Monitor & Remote Control.
@@ -45,16 +47,15 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
     private ActivityRemoteLiveViewBinding binding;
     private MyA1Application app;
 
-    private volatile boolean liveViewActive = false;
-    private Thread liveViewThread;
-    private final ConcurrentLinkedQueue<Runnable> remoteCommands = new ConcurrentLinkedQueue<>();
+    private volatile LiveSession session;
+    private volatile boolean hudDirty;
     private volatile SonyRemoteControl.CameraHud latestHud;
 
     private int activePickerPropCode = 0;
-    private boolean zoomed2x = false;
+    private AiPreview aiPreview;
+    private volatile boolean zoomed2x = false;
     private boolean portraitMode = false;
     private boolean capturedAny = false;
-    private boolean loggedResolution = false;
 
     private final Runnable onPhysicalUsbDetached = () -> {
         stopLiveViewLoop();
@@ -69,6 +70,7 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         binding = ActivityRemoteLiveViewBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
+        aiPreview = new AiPreview(binding);
         app = (MyA1Application) getApplication();
 
         hideSystemBars();
@@ -97,6 +99,8 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             binding.txtRemoteZoomToggle.setText(zoomed2x ? "2×" : "1×");
             binding.imgLiveView.setScaleX(zoomed2x ? 2.0f : 1.0f);
             binding.imgLiveView.setScaleY(zoomed2x ? 2.0f : 1.0f);
+            binding.focusReticle.setScaleX(binding.imgLiveView.getScaleX());
+            binding.focusReticle.setScaleY(binding.imgLiveView.getScaleY());
         });
 
         binding.txtRemoteRotate.setOnClickListener(v -> {
@@ -115,7 +119,7 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             return true;
         });
 
-        binding.btnRemoteAf.setOnClickListener(v -> remoteCommands.add(() -> {
+        binding.btnRemoteAf.setOnClickListener(v -> enqueue(() -> {
             try {
                 app.getPtpTransport().triggerAutofocusPulse();
             } catch (Exception err) {
@@ -126,7 +130,7 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         binding.btnRemoteShutter.setOnClickListener(v -> {
             binding.shutterFlashOverlay.setAlpha(0.75f);
             binding.shutterFlashOverlay.animate().alpha(0f).setDuration(200).start();
-            remoteCommands.add(() -> {
+            enqueue(() -> {
                 try {
                     app.getPtpTransport().triggerShutterCapture();
                     capturedAny = true;
@@ -136,26 +140,22 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             });
         });
 
-        binding.btnRemoteRec.setOnClickListener(v -> remoteCommands.add(() -> {
+        binding.btnRemoteRec.setOnClickListener(v -> enqueue(() -> {
             try {
                 app.getPtpTransport().toggleMovieRecording();
+                hudDirty = true;
             } catch (Exception err) {
                 runOnUiThread(() -> Toast.makeText(this, "录像切换失败：" + err.getMessage(), Toast.LENGTH_SHORT).show());
             }
         }));
 
         // 1-tap RemoteTouch Cancel / AF Re-Center (0xD2E5)
-        binding.btnZoneCancel.setOnClickListener(v -> remoteCommands.add(() -> {
-            try {
-                app.getPtpTransport().cancelRemoteTouch();
-                runOnUiThread(() -> {
-                    binding.focusReticle.clearFocusPoint();
-                    binding.btnZoneCancel.setVisibility(View.GONE);
-                });
-            } catch (Exception err) {
-                runOnUiThread(() -> Toast.makeText(this, "回中失败：" + err.getMessage(), Toast.LENGTH_SHORT).show());
-            }
-        }));
+        binding.btnZoneCancel.setOnClickListener(v -> sendFocus(true,0,0,0,0,0));
+    }
+
+    private void enqueue(Runnable command) {
+        LiveSession live = session;
+        if (live != null) live.commands.add(command);
     }
 
     @Override
@@ -167,6 +167,7 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
+        aiPreview.stop();
         stopLiveViewLoop();
         super.onPause();
     }
@@ -235,18 +236,35 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         SonyRemoteControl.ExtProp areaProp = hud != null ? hud.getFocusAreaProp() : null;
         long activeArea = areaProp != null ? areaProp.currentValue : 0L;
 
-        remoteCommands.add(() -> {
+        sendFocus(false,normX,normY,activeArea,clampedX,clampedY);
+    }
+
+    private void sendFocus(boolean cancel, float x, float y, long area, float viewX, float viewY) {
+        LiveSession live = session;
+        if (live == null) return;
+        long queued = System.nanoTime();
+        live.commands.focus(cancel,version -> {
+            long start = System.nanoTime();
             try {
-                app.getPtpTransport().setTouchFocusPoint(normX, normY, activeArea);
+                if (cancel) app.getPtpTransport().cancelRemoteTouch();
+                else app.getPtpTransport().setTouchFocusPoint(x,y,area);
                 runOnUiThread(() -> {
-                    binding.focusReticle.showFocusPoint(clampedX, clampedY, true);
-                    binding.btnZoneCancel.setVisibility(View.VISIBLE);
+                    if (session != live || !live.commands.current(version)) return;
+                    if (cancel) binding.focusReticle.clearFocusPoint();
+                    else binding.focusReticle.showFocusPoint(viewX,viewY,true);
+                    binding.btnZoneCancel.setVisibility(cancel ? View.GONE : View.VISIBLE);
                 });
             } catch (Exception err) {
                 runOnUiThread(() -> {
-                    binding.focusReticle.clearFocusPoint();
-                    Toast.makeText(this, err.getMessage(), Toast.LENGTH_SHORT).show();
+                    if (session != live || !live.commands.current(version)) return;
+                    if (!cancel) binding.focusReticle.clearFocusPoint();
+                    Toast.makeText(this,(cancel ? "回中失败：" : "")+err.getMessage(),Toast.LENGTH_SHORT).show();
                 });
+            } finally {
+                app.getDiagnosticLog().info("liveview",String.format(Locale.US,
+                        "%s · 排队 %.2f ms · 执行 %.2f ms · 累计合并选点 %d",
+                        cancel ? "回中" : "选点",(start-queued)/1e6,(System.nanoTime()-start)/1e6,
+                        live.commands.merged()));
             }
         });
     }
@@ -266,94 +284,177 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
     }
 
     private void startLiveViewLoop() {
-        if (liveViewActive || !app.getPtpTransport().supportsLiveViewRemote()) return;
-        liveViewActive = true;
+        if (session != null || !app.getPtpTransport().supportsLiveViewRemote()) return;
         app.getThumbnailLoader().setPaused(true);
-        liveViewThread = new Thread(this::liveViewLoop, "MyA1-LiveViewLandscape");
-        liveViewThread.setDaemon(true);
-        liveViewThread.start();
+        session = new LiveSession();
+        session.start();
     }
 
     private void stopLiveViewLoop() {
-        liveViewActive = false;
-        remoteCommands.clear();
-        Thread t = liveViewThread;
-        liveViewThread = null;
-        if (t != null) t.interrupt();
+        LiveSession old = session;
+        session = null;
+        binding.focusReticle.clearFocusPoint();
+        if (old != null) old.close();
         app.getThumbnailLoader().setPaused(false);
     }
 
-    private void liveViewLoop() {
-        long lastHudMs = 0L;
-        long fpsWindowStart = System.currentTimeMillis();
-        int fpsFrames = 0;
+    // A resumed activity gets new buffers and workers. An in-flight USB read from
+    // a previous session can complete, but cannot publish to the new session.
+    private final class LiveSession {
+        final LiveCommands commands = new LiveCommands();
+        final LiveFrames frames = new LiveFrames();
+        final Thread usb = new Thread(this::readLoop, "MyA1-PTP");
+        final Thread decoder = new Thread(this::decodeLoop, "MyA1-JPEG");
+        final AtomicReference<Bitmap> latest = new AtomicReference<>();
+        long fpsStart = SystemClock.elapsedRealtime();
+        int shown;
+        int decodedWidth, decodedHeight;
+        long usbNanos, waitNanos, decodeNanos;
+        int measured, duplicates;
+        final long[] jpegTimes = new long[300];
+        long jpegBytes;
+        long lastImageNs, maxGapNs, windowStartNs;
 
-        BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
-        decodeOpts.inScaled = false;
-        decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        void start() {
+            decoder.start();
+            usb.start();
+        }
 
-        while (liveViewActive && app.getPtpTransport().supportsLiveViewRemote()) {
-            boolean ranCommand = false;
-            Runnable cmd;
-            while ((cmd = remoteCommands.poll()) != null) {
-                cmd.run();
-                ranCommand = true;
-            }
+        void close() {
+            frames.close();
+            usb.interrupt();
+            decoder.interrupt();
+            latest.set(null);
+        }
 
-            long now = System.currentTimeMillis();
-            if (ranCommand || now - lastHudMs >= 1000L) {
-                lastHudMs = now;
-                try {
-                    SonyRemoteControl.CameraHud hud = app.getPtpTransport().fetchCameraHud();
-                    latestHud = hud;
-                    runOnUiThread(() -> renderHud(hud));
-                } catch (Exception ignored) {
-                }
-            }
-
-            if (!liveViewActive) break;
-
+        void readLoop() {
+            long lastHud = -1000;
             try {
-                byte[] jpeg = app.getPtpTransport().fetchLiveViewFrame();
-                if (jpeg != null && jpeg.length > 0 && liveViewActive) {
-                    Bitmap frame = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, decodeOpts);
-                    if (frame != null && liveViewActive) {
-                        if (!loggedResolution) {
-                            loggedResolution = true;
-                            int fw = frame.getWidth();
-                            int fh = frame.getHeight();
-                            app.getDiagnosticLog().info("liveview",
-                                    "实时取景原生分辨率：" + fw + "×" + fh + " (" + jpeg.length + " B)");
-                            runOnUiThread(() -> binding.txtLiveRes.setText(fw + "×" + fh));
-                        }
-                        fpsFrames++;
-                        long dt = System.currentTimeMillis() - fpsWindowStart;
-                        String fpsText = null;
-                        if (dt >= 1000L) {
-                            int fps = (int) Math.round(fpsFrames * 1000.0 / dt);
-                            fpsText = "LIVE · " + fps + " fps";
-                            fpsFrames = 0;
-                            fpsWindowStart = System.currentTimeMillis();
-                        }
-                        String finalFps = fpsText;
-                        runOnUiThread(() -> {
-                            if (!liveViewActive) return;
-                            binding.imgLiveView.setImageBitmap(frame);
-                            if (finalFps != null) binding.txtLiveFps.setText(finalFps);
-                        });
+                while (session == this && app.getPtpTransport().supportsLiveViewRemote()) {
+                    // Commands arriving during a slow press must not starve the next frame.
+                    int remaining = commands.size();
+                    while (session == this && remaining-- > 0) {
+                        Runnable cmd = commands.poll();
+                        if (cmd == null) break;
+                        cmd.run();
                     }
-                } else {
-                    Thread.sleep(30);
+                    if (session != this) break;
+                    long now = SystemClock.elapsedRealtime();
+                    if (hudDirty || now-lastHud >= 1000) {
+                        lastHud = now;
+                        hudDirty = false;
+                        try {
+                            var hud = app.getPtpTransport().fetchCameraHud();
+                            runOnUiThread(() -> {
+                                if (session != this) return;
+                                latestHud = hud;
+                                renderHud(hud);
+                            });
+                        } catch (Exception ignored) { }
+                    }
+                    if (session != this) break;
+                    LiveViewBuffer target = frames.acquire();
+                    try {
+                        long start = System.nanoTime();
+                        var jpeg = app.getPtpTransport().fetchLiveViewFrame(target);
+                        if (jpeg != null) {
+                            frames.publish(new LiveFrames.Packet(target,jpeg,start,System.nanoTime()));
+                            target = null; // ownership transferred to decoder
+                        } else Thread.sleep(30);
+                    } catch (InterruptedException stop) {
+                        break;
+                    } catch (Exception error) {
+                        if (session == this) Thread.sleep(120);
+                    } finally {
+                        if (target != null) frames.release(target);
+                    }
                 }
-            } catch (InterruptedException ie) {
-                break;
-            } catch (Exception err) {
-                try {
-                    Thread.sleep(120);
-                } catch (InterruptedException ie) {
-                    break;
-                }
+            } catch (InterruptedException stop) {
+                Thread.currentThread().interrupt();
+            } finally {
+                frames.close();
             }
+        }
+
+        void decodeLoop() {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inScaled = false;
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            boolean canSample = false;
+            LiveFrames.Packet previous = null;
+            try (var decoder = new LiveJpeg(message -> app.getDiagnosticLog().info("liveview",message))) {
+                while (session == this) {
+                    LiveFrames.Packet packet = frames.take();
+                    if (packet == null) return;
+                    int sample = canSample && !zoomed2x && aiPreview.halfPreview() ? 2 : 1;
+                    if (sample == opts.inSampleSize && packet.repeats(previous)) {
+                        frames.release(packet.owner());
+                        duplicates++;
+                        continue;
+                    }
+                    if (previous != null) frames.release(previous.owner());
+                    previous = null;
+                    var jpeg = packet.jpeg();
+                    long start = System.nanoTime();
+                    opts.inSampleSize = sample;
+                    Bitmap bitmap = decoder.decode(jpeg,opts);
+                    if (bitmap == null || session != this) {
+                        frames.release(packet.owner());
+                        continue;
+                    }
+                    previous = packet;
+                    long end = System.nanoTime();
+                    aiPreview.offer(bitmap,packet.received());
+                    if (latest.getAndSet(bitmap) == null) postDisplay();
+                    if (sample==1) canSample = Math.max(bitmap.getWidth(),bitmap.getHeight())>=1024;
+                    if (bitmap.getWidth()!=decodedWidth || bitmap.getHeight()!=decodedHeight) {
+                        decodedWidth = bitmap.getWidth();
+                        decodedHeight = bitmap.getHeight();
+                        String res = bitmap.getWidth()+"×"+bitmap.getHeight()+(sample==2 ? " · 中心 AI" : "");
+                        app.getDiagnosticLog().info("liveview","实时取景 "+res+" ("+jpeg.length()+" B)");
+                        runOnUiThread(() -> { if (session == this) binding.txtLiveRes.setText(res); });
+                    }
+                    usbNanos += packet.received()-packet.requested();
+                    waitNanos += start-packet.received();
+                    decodeNanos += end-start;
+                    jpegTimes[measured] = end-start;
+                    jpegBytes += jpeg.length();
+                    long received = packet.received();
+                    if (lastImageNs != 0) maxGapNs = Math.max(maxGapNs,received-lastImageNs);
+                    if (windowStartNs == 0) windowStartNs = received;
+                    lastImageNs = received;
+                    if (++measured == jpegTimes.length) {
+                        java.util.Arrays.sort(jpegTimes);
+                        double fps = (measured-1)*1e9 / Math.max(1L,received-windowStartNs);
+                        app.getDiagnosticLog().info("liveview", String.format(Locale.US,
+                                "300 帧平均 · PTP %.2f ms · 等待解码 %.2f ms · JPEG %.2f ms · %.1f KiB · JPEG P50/P95 %.2f/%.2f ms · 解码输入 %.1f fps · 最大收帧间隔 %.2f ms · 累计替换 %d 帧 · 跳过重复 %d 帧",
+                                usbNanos/300e6,waitNanos/300e6,decodeNanos/300e6,jpegBytes/(300.0*1024),
+                                jpegTimes[149]/1e6,jpegTimes[284]/1e6,fps,maxGapNs/1e6,frames.replaced(),duplicates));
+                        windowStartNs = maxGapNs = jpegBytes = 0;
+                        usbNanos = waitNanos = decodeNanos = measured = 0;
+                    }
+                }
+            } catch (InterruptedException stop) {
+                Thread.currentThread().interrupt();
+            } finally {
+                if (previous != null) frames.release(previous.owner());
+            }
+        }
+
+        void postDisplay() {
+            binding.imgLiveView.postOnAnimation(() -> {
+                if (session != this) return;
+                Bitmap bitmap = latest.getAndSet(null);
+                if (bitmap == null) return;
+                binding.imgLiveView.setImageBitmap(bitmap);
+                shown++;
+                long now = SystemClock.elapsedRealtime();
+                if (now-fpsStart >= 1000) {
+                    binding.txtLiveFps.setText("LIVE · "+Math.round(shown*1000.0/(now-fpsStart))+" fps");
+                    fpsStart = now;
+                    shown = 0;
+                }
+            });
         }
     }
 
@@ -397,9 +498,10 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             chip.setOnClickListener(v -> {
                 binding.remotePickerScroll.setVisibility(View.GONE);
                 activePickerPropCode = 0;
-                remoteCommands.add(() -> {
+                enqueue(() -> {
                     try {
                         app.getPtpTransport().setCameraExtProp(propCode, prop.dataType, val);
+                        hudDirty = true;
                     } catch (Exception err) {
                         runOnUiThread(() -> Toast.makeText(
                                 this, "参数写入失败：" + err.getMessage(), Toast.LENGTH_SHORT).show());

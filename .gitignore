@@ -29,3 +29,11 @@ captures/
 *.log
 .DS_Store
 Thumbs.db
+
+# Generated local NPU models & scratch outputs
+app/src/npu/assets/*.onnx
+.npu/
+runs/
+release/npu-demo/
+
+__pycache__/
