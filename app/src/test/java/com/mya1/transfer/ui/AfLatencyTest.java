@@ -4,6 +4,20 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class AfLatencyTest {
+    @Test public void spotWindowTracksProcessingWithoutIncludingUsbBacklog() {
+        AfLatency stats = new AfLatency();
+        assertEquals(8,stats.spotWindowMs());
+        stats.observeSpot(5_400_000L);
+        stats.record(0L,5_400_000L,24_000_000L,44_000_000L);
+        assertEquals(7,stats.spotWindowMs());
+        stats.observeSpot(200_000_000L);
+        assertTrue(stats.spotWindowMs() <= 10);
+        for (int i=0; i<12; i++) stats.observeSpot(16_000_000L);
+        assertEquals(0,stats.spotWindowMs());
+        for (int i=0; i<24; i++) stats.observeSpot(5_400_000L);
+        assertEquals(7,stats.spotWindowMs());
+    }
+
     @Test public void horizonUsesFrameAgeOnceAndCapsStalls() {
         assertEquals(88_000_000L, AfLatency.horizon(20_000_000L,4_000_000L));
         assertEquals(100_000_000L, AfLatency.horizon(150_000_000L,8_000_000L));

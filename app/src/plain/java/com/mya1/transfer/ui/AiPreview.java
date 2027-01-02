@@ -10,6 +10,7 @@ final class AiPreview {
         void onFollow(float x, float y, float boxW, float boxH, long receivedNs);
         default long returnNs() { return 4_000_000L; }
         default boolean isTurbo() { return false; }
+        default boolean quickSpot() { return false; }
         void onSearching();
         void onUnlocked();
         default void onFrameAnalyzed(long receivedNs) {}
@@ -22,6 +23,7 @@ final class AiPreview {
     long lockToken() { return 0; }
     int afPriorityWaitMs() { return 0; }
     int turboAfWaitMs(long[] frameNsOut) { return 0; }
+    boolean quickSpotReady() { return false; }
     void afState(long token, boolean pressed) {}
     void offer(LiveImage frame, long receivedNs) { frame.release(); }
     boolean halfPreview() { return false; }

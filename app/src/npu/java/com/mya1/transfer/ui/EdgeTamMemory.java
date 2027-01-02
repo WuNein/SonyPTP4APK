@@ -77,6 +77,18 @@ final class EdgeTamMemory {
     void setSpeed(FollowPoint.Speed s) { if (s != null) speed = s; }
     FollowPoint.State state() { return state; }
     boolean active() { return state != FollowPoint.State.IDLE; }
+    boolean previewSpot(float x, float y, long timeNs, long horizonNs, SportAim out) {
+        if (speed != FollowPoint.Speed.SPORT || state != FollowPoint.State.LOCKED ||
+                timeNs <= lastSeenNs || timeNs - lastSeenNs > 50_000_000L) return false;
+        sportAim.project(x,y,timeNs,trackW,trackH,horizonNs,out);
+        return Math.hypot(out.x-sentX,out.y-sentY) >= .003;
+    }
+
+    void rememberSpot(SportAim point, long timeNs) {
+        sentX = point.x;
+        sentY = point.y;
+        lastSentNs = timeNs;
+    }
     int ramUpdates() { return ramUpdates; }
     int drmUpdates() { return drmUpdates; }
     int rejectedFrames() { return rejectedFrames; }

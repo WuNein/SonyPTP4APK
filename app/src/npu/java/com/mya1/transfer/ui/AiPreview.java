@@ -10,9 +10,6 @@ import android.view.*;
 import android.widget.*;
 import androidx.activity.result.contract.ActivityResultContracts;
 
-import com.google.android.material.chip.Chip;
-import com.google.android.material.chip.ChipGroup;
-import com.mya1.transfer.BuildConfig;
 import com.mya1.transfer.databinding.ActivityRemoteLiveViewBinding;
 import java.io.InputStream;
 import java.util.*;
@@ -23,38 +20,28 @@ import java.util.concurrent.atomic.AtomicLong;
 final class AiPreview {
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
     private enum Mode {
-        EDGETAM_768_FAST("EdgeTAM · 768×768 快速 · 3 槽记忆", "EdgeTAM 768 快速", "edgetam768fast", false),
-        EDGETAM("EdgeTAM · 1024×1024 最高精度 (FP16+SAMURAI)", "EdgeTAM 1024", "edgetam", false),
-        LARGE_960_INT8("YOLO26l · 960×640 混合 INT8 · 推荐", "26l 960 INT8", "head_l_960.onnx", false),
-        YOLOE_LARGE_960_INT8("YOLOE-26l · 960×640 混合 INT8 · 自由词", "YOLOE-26l 960", "yoloe26l_960_int8.onnx", true),
-        SMALL("YOLO26s · 640×448 混合 INT8 · 极低延迟", "26s INT8", "head_s.onnx", false);
+        EDGETAM_RECT("EdgeTAM · 768×512 · 5 槽记忆", "EdgeTAM 768×512 五槽", "edgetam512"),
+        LARGE_960_INT8("YOLO26l · 960×640 混合 INT8 · 推荐", "26l 960 INT8", "head_l_960.onnx"),
+        SMALL("YOLO26s · 640×448 混合 INT8 · 极低延迟", "26s INT8", "head_s.onnx");
 
         final String title, shortTitle, asset;
-        final boolean openVocab;
-        Mode(String title, String shortTitle, String asset, boolean openVocab) {
+        Mode(String title, String shortTitle, String asset) {
             this.title = title;
             this.shortTitle = shortTitle;
             this.asset = asset;
-            this.openVocab = openVocab;
         }
 
-        boolean isEdgeTam() { return this == EDGETAM_768_FAST || this == EDGETAM; }
+        boolean isEdgeTam() {
+            return this == EDGETAM_RECT;
+        }
 
         boolean singleLane() {
             return isEdgeTam() || asset.contains("_960");
         }
 
-        static Mode[] available() {
-            List<Mode> list = new ArrayList<>();
-            for (Mode m : values()) {
-                if (!m.openVocab || BuildConfig.ENABLE_YOLOE) list.add(m);
-            }
-            return list.toArray(new Mode[0]);
-        }
-
         static Mode selected(android.content.Context c) {
             String key = c.getSharedPreferences("npu",0).getString("mode","");
-            for (Mode mode : available()) if (mode.name().equals(key)) return mode;
+            for (Mode mode : values()) if (mode.name().equals(key)) return mode;
             return LARGE_960_INT8;
         }
     }
@@ -64,7 +51,6 @@ final class AiPreview {
     private volatile Mode mode;
     private final TextView status;
     private final TextView modelBtn;
-    private final TextView promptBtn;
     private final TextView speedBtn;
     private static final ExecutorService SECOND = Executors.newSingleThreadExecutor();
     private volatile Run active;
@@ -85,6 +71,7 @@ final class AiPreview {
         void onFollow(float x, float y, float boxW, float boxH, long receivedNs);
         default long returnNs() { return 4_000_000L; }
         default boolean isTurbo() { return false; }
+        default boolean quickSpot() { return false; }
         void onSearching();
         void onUnlocked();
         default void onFrameAnalyzed(long receivedNs) {}
@@ -112,9 +99,15 @@ final class AiPreview {
         if (r == null) return 0;
         if (r.runMode.isEdgeTam()) {
             if (!r.edgeTamTracking && lock == 0) return 0;
-            return r.runMode == Mode.EDGETAM ? 30 : 24;
+            return 24;
         }
         return lock != 0 ? 16 : 0;
+    }
+
+    boolean quickSpotReady() {
+        Run r = active;
+        return r != null && r.lastQuickNs != 0 && System.nanoTime() - r.lastQuickNs < 100_000_000L
+                && r.inferStartNs == 0 && halfPressed;
     }
 
     /**
@@ -244,15 +237,6 @@ final class AiPreview {
         modelLp.topMargin = 8;
         panel.addView(modelBtn, modelLp);
 
-        promptBtn = new TextView(ctx);
-        promptBtn.setBackgroundColor(0xcc262036);
-        promptBtn.setTextColor(0xFFCE93D8);
-        promptBtn.setTextSize(12f);
-        promptBtn.setPadding(18, 10, 18, 10);
-        var promptLp = new LinearLayout.LayoutParams(-2, -2);
-        promptLp.topMargin = 8;
-        panel.addView(promptBtn, promptLp);
-
         speedBtn = new TextView(ctx);
         speedBtn.setBackgroundColor(0xcc1a2332);
         speedBtn.setTextColor(0xFF80DEEA);
@@ -267,7 +251,6 @@ final class AiPreview {
         stop();
 
         modelBtn.setOnClickListener(v -> showModelPicker(ctx));
-        promptBtn.setOnClickListener(v -> showPromptDialog(ctx, this::refreshControls));
         speedBtn.setOnClickListener(v -> applySpeed(target.speed().next()));
         speedBtn.setOnLongClickListener(v -> {
             FollowPoint.Speed[] all = FollowPoint.Speed.values();
@@ -290,10 +273,6 @@ final class AiPreview {
             else startActiveRun("HTP 加载中…");
         });
         status.setOnLongClickListener(v -> {
-            if (mode.openVocab) {
-                showPromptDialog(ctx, this::refreshControls);
-                return true;
-            }
             showModelPicker(ctx);
             return true;
         });
@@ -313,7 +292,7 @@ final class AiPreview {
     }
 
     private void showModelPicker(android.content.Context ctx) {
-        Mode[] modes = Mode.available();
+        Mode[] modes = Mode.values();
         String[] titles = new String[modes.length];
         int checked = 0;
         for (int i = 0; i < modes.length; i++) {
@@ -345,13 +324,6 @@ final class AiPreview {
 
     private void refreshControls() {
         modelBtn.setText("模型 · " + mode.shortTitle + " ▾");
-        if (mode.openVocab) {
-            List<String> ps = YoloeTextEncoder.loadSavedPrompts(overlay.getContext());
-            promptBtn.setText("词表 (" + ps.size() + ") ▾");
-            promptBtn.setVisibility(View.VISIBLE);
-        } else {
-            promptBtn.setVisibility(View.GONE);
-        }
         speedBtn.setText("跟焦速度 · " + target.speed().label + " ▾");
     }
 
@@ -381,6 +353,8 @@ final class AiPreview {
         volatile long inferStartNs;
         volatile long inferFrameNs;
         volatile long emaInferNs = 12_000_000L;
+        volatile long lastQuickNs;
+        int quickSent, quickTotal;
         long lastAppRefreshNs;
         private volatile long selection;
         private long initialized; // primary worker only
@@ -425,7 +399,7 @@ final class AiPreview {
 
         Run(Mode runMode) {
             this.runMode = runMode;
-            this.tracker = new Tracks(runMode.openVocab ? .28f : .4f);
+            this.tracker = new Tracks(.4f);
         }
 
         void schedule() {
@@ -705,7 +679,8 @@ final class AiPreview {
                     callbacks.onFrameAnalyzed(frame.receivedNs());
                     return;
                 }
-                synchronized (targetLock) { edgeTam.setSpeed(target.speed()); }
+                FollowPoint.Speed speed;
+                synchronized (targetLock) { speed = target.speed(); edgeTam.setSpeed(speed); }
                 long time = frame.receivedNs();
                 Bitmap bmp = frame.image().image;
                 long inferT0 = System.nanoTime();
@@ -751,7 +726,24 @@ final class AiPreview {
 
                 EdgeTam.StepResult step;
                 if (edgeTamTracking && initialized == ticket && edgeTam.active()) {
-                    step = edgeTam.track(bmp, time, immediateAf, callbacks.returnNs(), callbacks.isTurbo());
+                    long token = lock;
+                    boolean quick = runMode == Mode.EDGETAM_RECT && speed == FollowPoint.Speed.SPORT
+                            && callbacks.quickSpot() && halfPressed && token != 0;
+                    if (!quick) lastQuickNs = 0;
+                    EdgeTam.SpotSink spot = quick ? (x,y,w,h) -> {
+                        if (active != Run.this || ticket != selection || !edgeTamTracking ||
+                                token != lock || !halfPressed || refreshAfterShutter || !callbacks.quickSpot()) return false;
+                        callbacks.onFollow(x,y,w,h,time);
+                        lastQuickNs = time;
+                        callbacks.onFrameAnalyzed(time);
+                        quickSent++;
+                        return true;
+                    } : null;
+                    step = edgeTam.track(bmp, time, immediateAf, callbacks.returnNs(), callbacks.isTurbo(), spot);
+                    if (quick && ++quickTotal == 120) {
+                        Log.i("MyA1-Turbo","自由点提前移点 " + quickSent + "/120 帧");
+                        quickSent = quickTotal = 0;
+                    }
                 } else {
                     inferStartNs = 0L;
                     step = null;
@@ -838,7 +830,7 @@ final class AiPreview {
         });
         LinearLayout row = new LinearLayout(activity);
         Button check = new Button(activity);
-        check.setText("YOLO26 · NPU 自检");
+        check.setText("NPU 自检");
         check.setOnClickListener(v -> test(activity,null,false));
         check.setOnLongClickListener(v -> { test(activity,null,true); return true; });
         Button clip = new Button(activity);
@@ -849,16 +841,14 @@ final class AiPreview {
         ViewGroup parent = (ViewGroup)anchor.getParent();
         parent.addView(row);
         Button switcher = new Button(activity);
-        Button promptBtn = new Button(activity);
         Runnable refreshButtons = () -> {
             Mode cur = Mode.selected(activity);
             switcher.setText("模型 · "+cur.title);
-            List<String> ps = YoloeTextEncoder.loadSavedPrompts(activity);
-            promptBtn.setText("词表 ("+ps.size()+"/16) · "+YoloeVocab.summarize(ps));
-            promptBtn.setVisibility(cur.openVocab ? View.VISIBLE : View.GONE);
+            clip.setEnabled(!cur.isEdgeTam());
+            clip.setText(cur.isEdgeTam() ? "视频追踪仅限 YOLO" : "视频追踪");
         };
         switcher.setOnClickListener(v -> {
-            Mode[] modes = Mode.available();
+            Mode[] modes = Mode.values();
             Mode cur = Mode.selected(activity);
             String[] titles = new String[modes.length];
             int checked = 0;
@@ -873,135 +863,8 @@ final class AiPreview {
                         dialog.dismiss();
                     }).show();
         });
-        promptBtn.setOnClickListener(v -> showPromptDialog(activity, refreshButtons));
         refreshButtons.run();
         parent.addView(switcher);
-        parent.addView(promptBtn);
-    }
-
-    private static void showPromptDialog(android.content.Context ctx, Runnable onSaved) {
-        List<String> initial = YoloeTextEncoder.loadSavedPrompts(ctx);
-        LinkedHashSet<String> picked = new LinkedHashSet<>();
-        List<String> extras = new ArrayList<>();
-        for (String p : initial) {
-            String key = p.trim().toLowerCase(Locale.ROOT);
-            if (YoloeVocab.isKnown(key)) picked.add(key);
-            else extras.add(p);
-        }
-
-        float dp = ctx.getResources().getDisplayMetrics().density;
-        LinearLayout root = new LinearLayout(ctx);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding((int)(18*dp), (int)(12*dp), (int)(18*dp), (int)(6*dp));
-
-        TextView counter = new TextView(ctx);
-        counter.setTextSize(14f);
-        counter.setPadding(0, 0, 0, (int)(6*dp));
-        root.addView(counter);
-
-        LinearLayout presetRow = new LinearLayout(ctx);
-        EditText extraInput = new EditText(ctx);
-        extraInput.setHint("可选：补充词表外自定义英文词，逗号分隔");
-        extraInput.setText(String.join(", ", extras));
-        extraInput.setSingleLine(true);
-
-        Map<String, Chip> chipMap = new LinkedHashMap<>();
-        Runnable updateHeader = () -> {
-            int customCount = ClipBpe.parsePrompts(extraInput.getText().toString()).size();
-            counter.setText(String.format(Locale.US,
-                    "已选 %d / %d（实测高召回中英词表，点选即用）",
-                    Math.min(ClipBpe.MAX_PROMPTS, picked.size() + customCount), ClipBpe.MAX_PROMPTS));
-        };
-
-        for (YoloeVocab.Preset preset : YoloeVocab.PRESETS) {
-            Button b = new Button(ctx);
-            b.setText(preset.title());
-            b.setAllCaps(false);
-            b.setOnClickListener(v -> {
-                picked.clear();
-                for (Chip c : chipMap.values()) c.setChecked(false);
-                for (String en : preset.prompts()) {
-                    picked.add(en);
-                    Chip c = chipMap.get(en);
-                    if (c != null) c.setChecked(true);
-                }
-                extraInput.setText("");
-                updateHeader.run();
-            });
-            presetRow.addView(b, new LinearLayout.LayoutParams(0, -2, 1f));
-        }
-        Button clearBtn = new Button(ctx);
-        clearBtn.setText("清空");
-        clearBtn.setOnClickListener(v -> {
-            picked.clear();
-            for (Chip c : chipMap.values()) c.setChecked(false);
-            extraInput.setText("");
-            updateHeader.run();
-        });
-        presetRow.addView(clearBtn, new LinearLayout.LayoutParams(0, -2, .8f));
-        root.addView(presetRow);
-
-        ScrollView scroll = new ScrollView(ctx);
-        LinearLayout groupsBox = new LinearLayout(ctx);
-        groupsBox.setOrientation(LinearLayout.VERTICAL);
-        groupsBox.setPadding(0, (int)(6*dp), 0, (int)(6*dp));
-        for (YoloeVocab.Group group : YoloeVocab.GROUPS) {
-            TextView heading = new TextView(ctx);
-            heading.setText(group.title());
-            heading.setTypeface(null, Typeface.BOLD);
-            heading.setPadding(0, (int)(8*dp), 0, (int)(4*dp));
-            groupsBox.addView(heading);
-
-            ChipGroup cg = new ChipGroup(ctx);
-            cg.setChipSpacingHorizontal((int)(6*dp));
-            cg.setChipSpacingVertical((int)(4*dp));
-            for (YoloeVocab.Entry entry : group.entries()) {
-                Chip chip = new Chip(ctx);
-                chip.setText(entry.zh() + " · " + entry.en());
-                chip.setCheckable(true);
-                chip.setChecked(picked.contains(entry.en()));
-                chip.setOnClickListener(v -> {
-                    if (chip.isChecked()) {
-                        int customCount = ClipBpe.parsePrompts(extraInput.getText().toString()).size();
-                        if (picked.size() + customCount >= ClipBpe.MAX_PROMPTS) {
-                            chip.setChecked(false);
-                            Toast.makeText(ctx, "最多选择 16 个目标词", Toast.LENGTH_SHORT).show();
-                            return;
-                        }
-                        picked.add(entry.en());
-                    } else {
-                        picked.remove(entry.en());
-                    }
-                    updateHeader.run();
-                });
-                chipMap.put(entry.en(), chip);
-                cg.addView(chip);
-            }
-            groupsBox.addView(cg);
-        }
-        scroll.addView(groupsBox);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, (int)(320*dp)));
-        root.addView(extraInput);
-        updateHeader.run();
-
-        new android.app.AlertDialog.Builder(ctx)
-                .setTitle("YOLOE 中英词表选择")
-                .setView(root)
-                .setPositiveButton("应用", (d, w) -> {
-                    List<String> combined = new ArrayList<>(picked);
-                    for (String ex : ClipBpe.parsePrompts(extraInput.getText().toString())) {
-                        if (combined.size() >= ClipBpe.MAX_PROMPTS) break;
-                        if (!combined.contains(ex)) combined.add(ex);
-                    }
-                    if (combined.isEmpty()) {
-                        Toast.makeText(ctx, "至少保留 1 个目标词", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    YoloeTextEncoder.savePrompts(ctx, String.join(", ", combined));
-                    if (onSaved != null) onSaved.run();
-                })
-                .setNegativeButton("取消", null)
-                .show();
     }
 
     private static void test(MainActivity a, Uri uri, boolean paced) {
@@ -1022,12 +885,6 @@ final class AiPreview {
         root.addView(image);
         root.addView(overlay);
         root.addView(status,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
-        if (mode.openVocab) {
-            Button editPrompts = new Button(a);
-            editPrompts.setText("改词");
-            editPrompts.setOnClickListener(v -> showPromptDialog(a, null));
-            root.addView(editPrompts, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START));
-        }
         root.addView(back,new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.END));
         AtomicBoolean cancelled = new AtomicBoolean();
         dialog.setOnDismissListener(d -> cancelled.set(true));

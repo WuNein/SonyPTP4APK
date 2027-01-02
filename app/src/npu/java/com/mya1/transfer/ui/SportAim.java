@@ -19,15 +19,24 @@ final class SportAim {
     }
 
     void update(float mx,float my,long ns,float width,float height,long horizonNs) {
+        project(mx,my,ns,width,height,horizonNs,this);
         long dt=ns-lastTime;
         if (dt<=0 || dt>90_000_000L) {
             reset(mx,my,ns);
             return;
         }
         float sx=mx-lastX, sy=my-lastY;
-        x=mx;
-        y=my;
-        if (havePair) {
+        prevX=lastX; prevY=lastY; prevTime=lastTime;
+        lastX=mx; lastY=my; lastTime=ns;
+        dx=sx; dy=sy; havePair=true;
+    }
+
+    // Preview into a separate output without feeding provisional positions into history.
+    void project(float mx,float my,long ns,float width,float height,long horizonNs,SportAim out) {
+        float sx=mx-lastX, sy=my-lastY;
+        out.x=mx;
+        out.y=my;
+        if (havePair && ns>lastTime && ns-lastTime<=90_000_000L) {
             // Treat axes separately so vertical mask jitter cannot suppress horizontal motion.
             float scale=(float)horizonNs/(ns-prevTime);
             float lx=lead(sx,dx,mx-prevX,scale);
@@ -35,12 +44,9 @@ final class SportAim {
             float length=(float)Math.hypot(lx,ly);
             float cap=Math.min(.085f, Math.max(.025f,.55f*(float)Math.hypot(width,height)));
             float factor=length>cap ? cap/length : 1f;
-            x=Math.max(0f,Math.min(1f,mx+lx*factor));
-            y=Math.max(0f,Math.min(1f,my+ly*factor));
+            out.x=Math.max(0f,Math.min(1f,mx+lx*factor));
+            out.y=Math.max(0f,Math.min(1f,my+ly*factor));
         }
-        prevX=lastX; prevY=lastY; prevTime=lastTime;
-        lastX=mx; lastY=my; lastTime=ns;
-        dx=sx; dy=sy; havePair=true;
     }
 
     private static float lead(float step,float prior,float distance,float scale) {

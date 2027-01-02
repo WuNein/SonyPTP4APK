@@ -1,20 +1,8 @@
-"""Export & compile 3:2 rectangular EdgeTAM (768x512) directly from edgetam.pt for HTP v79.
+"""Export EdgeTAM with five memory slots and three mask candidates for HTP v79.
 
-Matches Sony A1's 3:2 Live View aspect ratio (1024x680) with ZERO squashing/letterbox waste:
-  - Input image : [1, 3, 512, 768] FLOAT32 in [0, 1] (ImageNet norm baked inside encoder)
-  - Feature map : [1, 256, 32, 48] -> 1,536 tokens (7.1x fewer self-attn MACs than 1024x1024!)
-  - Perceiver   : 16x16 rectangular 2x3 windows -> exact 512x64 memory tokens
-  - Mask output : [1, 3, 128, 192] (3 SAMURAI multimask candidates + 3 IoUs + 3 obj_ptrs)
-
-Outputs in app/src/npu/assets/:
-  - edgetam512_encoder.onnx   (Native HTP v79 FP16)
-  - edgetam512_mem_enc.onnx   (HTP v79 Pure W8A8)
-  - edgetam512_decoder.onnx   (HTP v79 Pure W8A16)
-  - edgetam512_mem_attn.onnx  (HTP v79 Pure W8A16, M=5 slots)
-  (Reuses existing 18 KB edgetam_prompt.onnx and edgetam_no_obj_ptr.bin!)
-
-Run with:
-    uv run tools/export_edgetam_rect.py
+Use --size 768x512 (default), 768x768, or 640x640. All variants share the
+prompt model and use FP16 image encoding, W8A8 memory encoding, and W8A16
+decoding and memory attention. Run with uv run --torch-backend cpu.
 """
 # /// script
 # requires-python = ">=3.12,<3.13"
@@ -25,6 +13,7 @@ Run with:
 #   "timm", "hydra-core", "iopath", "opencv-python>=4.9",
 # ]
 # ///
+import argparse
 import math
 import os
 import sys
@@ -54,12 +43,21 @@ from ultralytics.utils import QNN_HTP_TARGETS
 from ultralytics.utils.export.qnn import qnn_session
 
 CKPT_PATH = EDGETAM_DIR / "edgetam.pt"
-WORK = EDGETAM_DIR / "work_768x768"
+SIZES = {"768x768": "edgetam768", "768x512": "edgetam512", "640x640": "edgetam640"}
+SIZE = "768x768"
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--size", choices=SIZES, default="768x512")
+    SIZE = parser.parse_args().size
+PREFIX = SIZES[SIZE]
+WORK = EDGETAM_DIR / f"work_{SIZE}"
 ASSETS = ROOT / "app" / "src" / "npu" / "assets"
+# Keep experimental 640 exports out of app builds.
+OUTPUT = WORK / "assets" if SIZE == "640x640" else ASSETS
 
-IMG_H, IMG_W = 768, 768
-FEAT_H, FEAT_W = IMG_H // 16, IMG_W // 16  # 48, 48 -> 2304 square tokens (3x3 perceiver windows!)
-MASK_H, MASK_W = IMG_H // 4, IMG_W // 4    # 192, 192
+IMG_W, IMG_H = map(int, SIZE.split("x"))
+FEAT_H, FEAT_W = IMG_H // 16, IMG_W // 16
+MASK_H, MASK_W = IMG_H // 4, IMG_W // 4
 NUM_MEM_SLOTS = 5       # Slot 0: cond; Slots 1..2: DRM; Slots 3..4: RAM
 TOKENS_PER_MEM = 512
 NUM_PTR_SLOTS = 5
@@ -86,6 +84,11 @@ def patch_perceiver_rect(perceiver):
         B, C, H, W = x.shape
         latents_2d = self.latents_2d.unsqueeze(0).expand(B, -1, -1).view(-1, 1, C)
         nw = int(math.sqrt(self.num_latents_2d))  # 16
+        # Preserve the trained 16x16 local memory grid. For 640 only the
+        # local branch needs resampling; global memory sees all 40x40 tokens.
+        if FEAT_H % nw or FEAT_W % nw:
+            H, W = math.ceil(FEAT_H / nw) * nw, math.ceil(FEAT_W / nw) * nw
+            x = F.interpolate(x, size=(H, W), mode="bilinear", align_corners=False)
         wh, ww = H // nw, W // nw
         x = x.permute(0, 2, 3, 1)
         x = x.view(B, nw, wh, nw, ww, C).permute(0, 1, 3, 2, 4, 5).contiguous().view(-1, wh * ww, C)
@@ -142,7 +145,7 @@ def apply_real_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> to
 
 
 class RectImageEncoderExport(nn.Module):
-    """[1, 3, 512, 768] float in [0, 1] -> (image_embeddings, hr1, hr2, pix_feat)."""
+    """[1, 3, H, W] float in [0, 1] -> (image_embeddings, hr1, hr2, pix_feat)."""
 
     def __init__(self, sam2):
         super().__init__()
@@ -165,7 +168,7 @@ class RectImageEncoderExport(nn.Module):
 
 
 class RectMemoryEncoderExport(nn.Module):
-    """(pix_feat [1,256,32,48], mask_for_mem [1,1,512,768]) -> maskmem_features [1,512,64]."""
+    """(pix_feat [1,256,H/16,W/16], mask_for_mem [1,1,H,W]) -> maskmem_features [1,512,64]."""
 
     def __init__(self, sam2):
         super().__init__()
@@ -261,7 +264,7 @@ class MemoryAttentionLayerExport(nn.Module):
 
 
 class RectMemoryAttentionExport(nn.Module):
-    """2-layer RoPE MemoryAttention for 32x48 (1536 tokens) + M=5 static RAM/DRM slots."""
+    """2-layer RoPE MemoryAttention with M=5 static RAM/DRM slots."""
 
     def __init__(self, sd: dict[str, torch.Tensor], maskmem_pos_enc: np.ndarray):
         super().__init__()
@@ -284,7 +287,7 @@ class RectMemoryAttentionExport(nn.Module):
         ptr_zero_pos = torch.zeros(PTR_TOKENS, 64, dtype=torch.float32)
         self.register_buffer("mem_pos_full", torch.cat(bank_pos + [ptr_zero_pos], dim=0).unsqueeze(0))
 
-        cos_q, sin_q = compute_axial_cos_sin(256, FEAT_W, FEAT_H, scale_to_64=True)  # (1, 1536, 128)
+        cos_q, sin_q = compute_axial_cos_sin(256, FEAT_W, FEAT_H, scale_to_64=True)
         self.register_buffer("cos_q", cos_q)
         self.register_buffer("sin_q", sin_q)
 
@@ -354,7 +357,7 @@ def compile_htp79(src_onnx: Path, dst_onnx: Path, tag: str, fp16: bool = False):
         if not op.domain:
             op.version = 18
     onnx.checker.check_model(m)
-    ASSETS.mkdir(parents=True, exist_ok=True)
+    OUTPUT.mkdir(parents=True, exist_ok=True)
     onnx.save(m, str(dst_onnx))
     print(f"Saved HTP v79 {tag} -> {dst_onnx} ({dst_onnx.stat().st_size / 1e6:.2f} MB)")
 
@@ -367,15 +370,20 @@ def quantize_and_compile(src_onnx: Path, samples: list, tag: str, act_type: Quan
     cfg = get_qnn_qdq_config(str(pre), CalibReader(samples),
                              activation_type=act_type, weight_type=weight_type, per_channel=True)
     quantize(str(pre), str(qdq), cfg)
-    compile_htp79(qdq, ASSETS / f"{tag}.onnx", tag, fp16=False)
+    compile_htp79(qdq, OUTPUT / f"{tag}.onnx", tag, fp16=False)
     return qdq
 
 
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
-    ASSETS.mkdir(parents=True, exist_ok=True)
+    OUTPUT.mkdir(parents=True, exist_ok=True)
 
-    print("=== [1/5] Loading EdgeTAM & Exporting 768x512 (3:2) FP32 ONNX Modules ===")
+    if not (ASSETS / "edgetam_prompt.onnx").is_file():
+        from export_edgetam import build_prompt_encoder
+        ASSETS.mkdir(parents=True, exist_ok=True)
+        build_prompt_encoder()
+
+    print(f"=== [1/5] Loading EdgeTAM & Exporting {SIZE} FP32 ONNX Modules ===")
     GlobalHydra.instance().clear()
     initialize_config_dir(config_dir=str(REPO_DIR / "sam2" / "configs"), version_base="1.2")
     sam2 = build_sam2("edgetam.yaml", str(CKPT_PATH), device="cpu").eval()
@@ -383,7 +391,7 @@ def main():
     print(f"Replaced {n_gelu} nn.GELU modules with tanh-approx GELU for QNN HTP v79")
     patch_perceiver_rect(sam2.spatial_perceiver)
 
-    # Precompute constant maskmem_pos_enc for 32x48 (identical 16x16 2D sine pos + 256 zero 1D pos)
+    # Precompute constant maskmem_pos_enc (identical 16x16 2D sine pos + 256 zero 1D pos)
     with torch.no_grad():
         dummy_feat = torch.zeros(1, 256, FEAT_H, FEAT_W)
         dummy_mask = torch.zeros(1, 1, IMG_H, IMG_W)
@@ -400,10 +408,10 @@ def main():
     dec_mod = RectVideoDecoderExport(sam2).eval()
     mattn_mod = RectMemoryAttentionExport(sd, maskmem_pos_enc).eval()
 
-    enc_fp32 = WORK / "edgetam768_encoder_fp32.onnx"
-    menc_fp32 = WORK / "edgetam768_mem_enc_fp32.onnx"
-    dec_fp32 = WORK / "edgetam768_decoder_fp32.onnx"
-    mattn_fp32 = WORK / "edgetam768_mem_attn_fp32.onnx"
+    enc_fp32 = WORK / f"{PREFIX}_encoder_fp32.onnx"
+    menc_fp32 = WORK / f"{PREFIX}_mem_enc_fp32.onnx"
+    dec_fp32 = WORK / f"{PREFIX}_decoder_fp32.onnx"
+    mattn_fp32 = WORK / f"{PREFIX}_mem_attn_fp32.onnx"
 
     with torch.no_grad():
         d_img = torch.zeros(1, 3, IMG_H, IMG_W)
@@ -429,7 +437,7 @@ def main():
                           output_names=["pix_feat"],
                           opset_version=18, do_constant_folding=True, dynamo=False)
 
-    print("=== [2/5] Running 768x512 FP32 Multi-Frame Tracking & Collecting Calibration ===")
+    print(f"=== [2/5] Running {SIZE} FP32 Multi-Frame Tracking & Collecting Calibration ===")
     enc_s = ort.InferenceSession(str(enc_fp32), providers=["CPUExecutionProvider"])
     prm_s = ort.InferenceSession(str(ASSETS / "edgetam_prompt.onnx"), providers=["CPUExecutionProvider"])
     dec_s = ort.InferenceSession(str(dec_fp32), providers=["CPUExecutionProvider"])
@@ -516,26 +524,26 @@ def main():
                 ptr_mask[0, 1:NUM_PTR_SLOTS - 1] = ptr_mask[0, 2:NUM_PTR_SLOTS]
                 ptr_bank[0, NUM_PTR_SLOTS - 1] = ptr_best; ptr_mask[0, NUM_PTR_SLOTS - 1] = 1.0
 
-    print("=== 768x512 (3:2) FP32 Pan Verification (bus.jpg) ===")
+    print(f"=== {SIZE} FP32 Pan Verification (bus.jpg) ===")
     for fi, dx, best, sc, ob, px_n, cx, cy in bus_log:
         print(f"  frame {fi} (dx={dx:+3d}px): mask#{best} iou={sc:.3f} obj={ob:+.2f} px={px_n:4d} ctr=({cx:.3f},{cy:.3f})")
 
-    print("=== [3/5] Compiling edgetam768_encoder (Native HTP v79 FP16 — exact RepViT features) ===")
-    compile_htp79(enc_fp32, ASSETS / "edgetam768_encoder.onnx", "edgetam768_encoder", fp16=True)
+    print(f"=== [3/5] Compiling {PREFIX}_encoder (Native HTP v79 FP16 — exact RepViT features) ===")
+    compile_htp79(enc_fp32, OUTPUT / f"{PREFIX}_encoder.onnx", f"{PREFIX}_encoder", fp16=True)
 
-    print("=== [4/5] Quantizing & Compiling edgetam768_mem_enc (W8A8) + edgetam768_decoder (W8A16) ===")
-    quantize_and_compile(menc_fp32, menc_calib, "edgetam768_mem_enc", QuantType.QUInt8, QuantType.QUInt8)
-    quantize_and_compile(dec_fp32, dec_calib, "edgetam768_decoder", QuantType.QUInt16, QuantType.QUInt8)
+    print(f"=== [4/5] Quantizing & Compiling {PREFIX}_mem_enc (W8A8) + {PREFIX}_decoder (W8A16) ===")
+    quantize_and_compile(menc_fp32, menc_calib, f"{PREFIX}_mem_enc", QuantType.QUInt8, QuantType.QUInt8)
+    quantize_and_compile(dec_fp32, dec_calib, f"{PREFIX}_decoder", QuantType.QUInt16, QuantType.QUInt8)
 
-    print("=== [5/5] Quantizing & Compiling edgetam768_mem_attn (W8A16, scaled RoPE->64, M=5) ===")
-    mattn_qdq = quantize_and_compile(mattn_fp32, mattn_calib, "edgetam768_mem_attn", QuantType.QUInt16, QuantType.QUInt8)
+    print(f"=== [5/5] Quantizing & Compiling {PREFIX}_mem_attn (W8A16, scaled RoPE->64, M=5) ===")
+    mattn_qdq = quantize_and_compile(mattn_fp32, mattn_calib, f"{PREFIX}_mem_attn", QuantType.QUInt16, QuantType.QUInt8)
     q_ma = ort.InferenceSession(str(mattn_qdq), providers=["CPUExecutionProvider"])
     ref_ma = ma_s.run(None, mattn_calib[0])[0]
     got_ma = q_ma.run(None, mattn_calib[0])[0]
     cos_ma = float(np.dot(ref_ma.ravel(), got_ma.ravel()) / (np.linalg.norm(ref_ma) * np.linalg.norm(got_ma)))
-    print(f"edgetam768_mem_attn W8A16 vs FP32 cosine={cos_ma:.6f}")
+    print(f"{PREFIX}_mem_attn W8A16 vs FP32 cosine={cos_ma:.6f}")
     assert cos_ma > 0.995
-    print("SUCCESS! ALL 4 EDGETAM 768x768 HTP v79 MODELS READY!")
+    print(f"SUCCESS! ALL 4 EDGETAM {SIZE} HTP v79 MODELS READY!")
 
 
 if __name__ == "__main__":

@@ -25,13 +25,14 @@ import java.util.Map;
  * On-device EdgeTAM (Meta 2025) HTP v79 video segmentation tracker combined with
  * SAMURAI (Kalman motion-aware memory + multi-mask selection) and DAM4SAM (dual memory).
  *
- * Supports arbitrary rectangular/square resolutions dynamically via ONNX tensor shapes:
- *  - "edgetam512" : 768x512 (3:2 Sony A1 native aspect, 3 SAMURAI masks, ~10-12 ms HTP)
- *  - "edgetam"    : 1024x1024 (high-precision square, 1 mask, ~30 ms HTP)
+ * The bundled 768x512 model uses five attention slots and three mask candidates.
  */
 final class EdgeTam implements AutoCloseable {
     interface AfSink {
         void onDecision(EdgeTamMemory.Decision decision, float objLogit, float boxW, float boxH);
+    }
+    interface SpotSink {
+        boolean send(float x, float y, float width, float height);
     }
 
     record StepResult(
@@ -74,6 +75,12 @@ final class EdgeTam implements AutoCloseable {
     }
 
     private final EdgeTamMemory memory = new EdgeTamMemory();
+    private final MaskAnchor anchor;
+    private final MaskAnchor recent = new MaskAnchor();
+    private final float[] local = new float[7];
+    private final SportAim provisional = new SportAim();
+    private boolean recentValid;
+    private int holdOff;
     private final float[] noObjPtr = new float[EdgeTamMemory.PTR_DIM];
     private final float[] tmpMemFeat = new float[EdgeTamMemory.SLOT_FLOATS];
     private final float[] tmpObjPtr = new float[EdgeTamMemory.PTR_DIM];
@@ -152,11 +159,9 @@ final class EdgeTam implements AutoCloseable {
 
         OrtSession sEnc = null, sPrm = null, sAttn = null, sDec = null, sMem = null;
         try {
-            String attnPrefix = prefix;
-            if ("edgetam768fast".equals(prefix)) prefix = "edgetam768";
             sEnc = loadAssetSession(app, env, htpOpts, prefix + "_encoder.onnx");
             sPrm = loadAssetSession(app, env, cpuOpts, "edgetam_prompt.onnx");
-            sAttn = loadAssetSession(app, env, htpOpts, attnPrefix + "_mem_attn.onnx");
+            sAttn = loadAssetSession(app, env, htpOpts, prefix + "_mem_attn.onnx");
             sDec = loadAssetSession(app, env, htpOpts, prefix + "_decoder.onnx");
             sMem = loadAssetSession(app, env, htpOpts, prefix + "_mem_enc.onnx");
             encSession = sEnc;
@@ -192,6 +197,8 @@ final class EdgeTam implements AutoCloseable {
             };
 
             encImageUint8 = imgInfo.type == OnnxJavaType.UINT8;
+            anchor = !encImageUint8 && iw == 768 && ih == 512 && mw == 192 && mh == 128
+                    ? new MaskAnchor() : null;
             if (encImageUint8) {
                 imgBufU8 = ByteBuffer.allocateDirect(3 * ih * iw).order(ByteOrder.nativeOrder());
                 imgBufF32 = null;
@@ -292,8 +299,8 @@ final class EdgeTam implements AutoCloseable {
             memEncOut = Collections.singletonMap("maskmem_features", memFeatOutT);
 
             Log.i("MyA1-NPU", String.format(Locale.US,
-                    "EdgeTAM [%s] %dx%d (mask %dx%d x%d) HTP v79 ready in %.1f ms",
-                    prefix, iw, ih, mw, mh, numMasks, (System.nanoTime() - t0) / 1e6));
+                    "EdgeTAM [%s] %dx%d (mask %dx%d x%d, slots=%d) HTP v79 ready in %.1f ms",
+                    prefix, iw, ih, mw, mh, numMasks, slots, (System.nanoTime() - t0) / 1e6));
         } catch (Exception | LinkageError e) {
             closeQuiet(sEnc);
             closeQuiet(sPrm);
@@ -343,7 +350,12 @@ final class EdgeTam implements AutoCloseable {
     FollowPoint.Speed speed() { return memory.speed(); }
     void setSpeed(FollowPoint.Speed s) { memory.setSpeed(s); }
     Tracks.Box predictedBox(long timeNs) { return memory.predictedBox(timeNs); }
-    void reset() { memory.clear(); }
+    void reset() {
+        memory.clear();
+        recentValid = false;
+        holdOff = 0;
+        if (anchor != null) anchor.clear();
+    }
 
     /** Frame 0: segments object at normalized click (normX, normY) and anchors permanent Slot 0 memory. */
     StepResult initClick(Bitmap frame, float normX, float normY, long timeNs) throws Exception {
@@ -351,6 +363,8 @@ final class EdgeTam implements AutoCloseable {
     }
 
     StepResult initClick(Bitmap frame, float normX, float normY, long timeNs, AfSink afSink) throws Exception {
+        recentValid = false;
+        holdOff = 0;
         long tStart = System.nanoTime();
         prepareImage(frame);
 
@@ -379,6 +393,7 @@ final class EdgeTam implements AutoCloseable {
         float objLogit = objLogitBuf.get(0);
         // Compute aim point first and emit AF BEFORE painting overlay or running mem_enc!
         postMaskFloat(masksBuf, best, mw, mh, null, iw, ih, true, false, null, stats);
+        if (anchor != null) anchor.seed(imgBufF32, masksBuf, best, stats);
         int fgPixels = (int) stats[0];
         float aimX = fgPixels > 0 ? stats[1] : cx;
         float aimY = fgPixels > 0 ? stats[2] : cy;
@@ -434,8 +449,24 @@ final class EdgeTam implements AutoCloseable {
     }
 
     StepResult track(Bitmap frame, long timeNs, AfSink afSink, long returnNs, boolean turbo) throws Exception {
+        return track(frame,timeNs,afSink,returnNs,turbo,null);
+    }
+
+    StepResult track(Bitmap frame, long timeNs, AfSink afSink, long returnNs, boolean turbo,
+                     SpotSink spot) throws Exception {
         long tStart = System.nanoTime();
         prepareImage(frame);
+        boolean early = false;
+        boolean eligible = spot != null && turbo && anchor != null;
+        if (eligible && recentValid && holdOff == 0 && recent.locate(imgBufF32, local)) {
+            long age = System.nanoTime() - timeNs;
+            if (age >= 0 && age <= 12_000_000L && memory.previewSpot(local[1],local[2],timeNs,
+                    AfLatency.horizon(age,returnNs,true),provisional)) {
+                early = spot.send(provisional.x,provisional.y,local[5]-local[3],local[6]-local[4]);
+            }
+        }
+        recentValid = false;
+        if (holdOff > 0) holdOff--;
 
         long t0 = System.nanoTime();
         try (OrtSession.Result ignored = encSession.run(encIn, Collections.emptySet(), encOut)) {}
@@ -463,6 +494,8 @@ final class EdgeTam implements AutoCloseable {
 
         // 1. Stats-only pass (<0.08 ms) -> evaluate & emit AF immediately BEFORE painting overlay or mem_enc!
         postMaskFloat(masksBuf, best, mw, mh, null, iw, ih, false, absent, null, stats);
+        if (anchor != null && memory.state() == FollowPoint.State.LOCKED)
+            anchor.refine(imgBufF32, masksBuf, best, stats, timeNs);
         int fgPixels = (int) stats[0];
         float aimX = stats[1], aimY = stats[2];
         float minX = stats[3], minY = stats[4], maxX = stats[5], maxY = stats[6];
@@ -471,8 +504,27 @@ final class EdgeTam implements AutoCloseable {
 
         EdgeTamMemory.Decision decision = memory.evaluate(objLogit, score, fgPixels, aimX, aimY, bw, bh, timeNs,
                 returnNs < 0 ? 65_000_000L : AfLatency.horizon(System.nanoTime()-timeNs, returnNs, turbo));
+        if (anchor != null && decision.justReacquired())
+            anchor.seed(imgBufF32, masksBuf, best, stats);
+        if (early) {
+            // Validate the raw location, not the predicted point (different delivery times).
+            if (!decision.visible() || Math.hypot(local[1]-aimX,local[2]-aimY) > .016) {
+                holdOff = 4;
+            } else {
+                memory.rememberSpot(provisional,timeNs);
+                decision = new EdgeTamMemory.Decision(decision.state(),true,false,false,
+                        provisional.x,provisional.y,decision.filteredX(),decision.filteredY(),
+                        decision.storeAction(),decision.normIou());
+            }
+        }
         if (afSink != null) {
             afSink.onDecision(decision, objLogit, Math.max(0.04f, bw), Math.max(0.04f, bh));
+        }
+        if (eligible && decision.visible() && !decision.justReacquired() && objLogit >= 2f
+                && decision.normIou() >= .5f && holdOff == 0) {
+            recent.seed(imgBufF32, masksBuf, best, stats);
+            System.arraycopy(stats,0,local,0,stats.length);
+            recentValid = true;
         }
 
         // 2. Now paint UI overlay + optional memory encoding IN PARALLEL while USB already moves the AF point!

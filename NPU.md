@@ -4,19 +4,17 @@
 
 ---
 
-## 一、精简后的默认 4 款打包模型（可选 `-Pyoloe=true`）
+## 一、1.2.1 的三款模型
 
-已移除冗余与低性价比的 W8A16、26n/26m、半采样旧模型及 5 槽 768 中间档，同时将体积较大的自由词 **YOLOE-26l（~118 MB）保留源码但改为默认不打包**（按需传 `-Pyoloe=true` 即可重新纳入 APK），并剥离离线预编译模型无需用到的 `libQnnHtpPrepare.so`（`-37.7 MB`）与未上市 `V85` 库（`-5.8 MB`）：
+| 模型 | 输入尺寸 | 适用场景 |
+| --- | --- | --- |
+| EdgeTAM 五槽 | 768×512 | 点选任意物体。保留首帧、两份干扰物记忆、两份近期外观和三个候选掩膜 |
+| YOLO26l（默认） | 960×640 | 识别常见类别，适合需要在多个目标间持续追踪的场景 |
+| YOLO26s | 640×448 | 优先降低检测耗时 |
 
-| 菜单选项 | 底层资产 | 分辨率 / 量化 | 适用场景 |
-| :--- | :--- | :--- | :--- |
-| **EdgeTAM · 768×768 快速 · 3 槽记忆** | `src/npu/assets/edgetam768_{encoder,mem_enc,decoder}.onnx` + `edgetam768fast_mem_attn.onnx` + `edgetam_prompt.onnx` | `768×768` FP16 + 3 槽记忆 | 低延迟任意物体点击分割追踪（~17.9 ms） |
-| **EdgeTAM · 1024×1024 最高精度** | `src/npu/assets/edgetam_{encoder,mem_enc,decoder,mem_attn}.onnx` + `edgetam_prompt.onnx` | `1024×1024` FP16 + 5 槽记忆 | 小目标、复杂背景与极限分割精度 |
-| **YOLO26l · 960×640 混合 INT8** *(默认)* | `src/npu/assets/head_l_960.onnx` | `960×640` 混合 INT8（主干 QUInt8 / 检测头 QUInt16） | COCO 80 类高召回检测 + 外观 Re-ID，OnePlus 13 实测解码+推理中位数 ~6 ms |
-| **YOLO26s · 640×448 混合 INT8 · 极低延迟** | `src/npu/assets/head_s.onnx` | `640×448` 混合 INT8（UINT8 NHWC 直传） | 超低延迟场景（HTP 推理 ~1.5–1.8 ms） |
-| **YOLOE-26l · 960×640 混合 INT8** *(可选 `-Pyoloe=true`)* | `src/yoloe/assets/yoloe26l_960_int8.onnx` + `yoloe_clip_text.onnx` + `yoloe26l_reprta.onnx` + `clip_bpe.bin` | `960×640` 混合 INT8 + MobileCLIP2-B | 源码保留、默认不打进 APK；需要自由词开放检测时加 `-Pyoloe=true` 编译即可 |
+EdgeTAM 使用 FP16 图像编码器、W8A8 记忆编码器、W8A16 解码器和记忆注意力模块。两个 YOLO 模型使用混合精度量化。视频文件追踪使用 YOLO，实时取景支持全部三款模型。
 
-> 所有模型在 APK 中以非压缩方式存储并直接 `mmap` 到 ORT/QNN HTP v79，禁用 CPU 回退（`session.disable_cpu_ep_fallback=1`）。模型文件默认不纳入 Git，按需由下方脚本导出至 `app/src/npu/assets/`。
+Gradle 的 `stageNpuAssets` 只复制 `app/build.gradle` 中列出的资源。七个 ONNX 文件对应三款模型，其中 EdgeTAM 包含四个 HTP 模块和一个 CPU 点选提示编码器。模型文件保存在本地，不纳入 Git。
 
 ---
 
@@ -27,6 +25,9 @@
   - 急停、明显反转或丢失重获时自动收敛速度，避免过冲；丢失目标后在扩大搜索区内结合类别与外观 Re-ID 特征（HSV + 空间梯度描述符）重新捕获。
 - **EdgeTAM（Meta 2025）+ SAMURAI / DAM4SAM 双记忆库**：
   - 首次点选保留当前显示帧在推理线程直接建立记忆；追踪帧按时间节流提交 RAM（近期外观）与 DRM（干扰物）记忆槽，防止高帧率下记忆污染；遮挡/低置信度时冻结记忆并释放 S1，重现后自动重锁。
+- **点位校正与提前移点**
+  - EdgeTAM 在掩膜内匹配目标纹理，减少轮廓变化引起的重心漂移。目标重新锁定后重新建立参考。
+  - 启用 USB Turbo、自由点或扩展点、极速并保持半按时，可靠的局部匹配可提前发起移点。完整模型继续逐帧校验，纹理不足、匹配不明确或帧过旧时等待完整结果。
 - **多模式对焦协同**：
   - **点对焦 / 扩展点**：首次移点后保持 S1 半按，后续用 `0xD2DC` 高频移动对焦点；
   - **跟踪: 广域 / 区 / 中间**：支持直接点按拉起原厂触屏跟踪（`0xD2E4`），释放或点框外时自动撤防。
@@ -38,25 +39,24 @@
 搭配开启了 **`MENU → 设置 → 扩展设置 → USB高速跟焦 → 开`** 的 `Sony-A1-Plugin` 相机插件时，App 会自动探测并切换至 Turbo 通道（未开启或连接普通原厂机身时无感回退标准 PC Remote JPEG）：
 
 - **`0x92F0`（`MYA1_GET_HMONI`）**：以 `600 KiB` 单 URB 直接拉取相机 `H_MONI` `640×426` UYVY 帧，支持 `SKIP_DUP` 64 字节重复帧跳过与 NEON UYVY→ARGB 转换，OnePlus 13 + Sony A1 实测稳定 **77–90 fps**（单帧 DMA `2–3 ms`，NEON `< 1 ms`）。
-- **零额外往返 AF 顺路夹带 & `0x92F1`（`MYA1_SET_AF`）**：可将 AI 对焦坐标与实测框尺寸直接夹带在 `0x92F0` 参数中（或经 `0x92F1` 异步投递），手机端发送至相机确认 P50 约 **1.0 ms**，完整「收帧→推理→确认」P50 约 **13.0 ms**（YOLO26l 960）。
+- **零额外往返 AF 顺路夹带 & `0x92F1`（`MYA1_SET_AF`）**：可将 AI 对焦坐标与实测框尺寸直接夹带在 `0x92F0` 参数中（或经 `0x92F1` 异步投递），夹带模式分别统计收帧到发起请求、解码及分析、排队和取帧事务耗时。相机没有单独返回该坐标生效的时间。
 - **与原厂 120 Hz 跟踪协同（`Tracking:Wide` + `H8/H9/H10`）**：点击目标时先通过 `0xD2E4` 拉起原厂 120 Hz 跟踪框，跟踪中由相机侧 CP `H8/H9` 实时吸收手机 NPU 坐标微调；当原厂跟踪框偏离 AI 实测框或失锁时，CP `H10` 自动重锚定/重新拉起。
 
 ---
 
-## 四、实机基准参考（OnePlus 13 / OPD2413，SM8750 HTP v79）
+## 四、如何读延迟日志
 
-- **EdgeTAM 768（64 帧水平平移合成回放）**：
-  - FP16 五槽：编码 `6.15 ms`，注意力 `7.22 ms`，整帧 `18.97 ms`，平均水平误差 `3.47 px`；
-  - FP16 三槽（快速）：编码 `6.12 ms`，注意力 `6.28 ms`，整帧 `17.89 ms`，平均水平误差 `4.09 px`。
-  - *(已验证 W8A16 编码器虽能将特征余弦相似度修至 0.965–0.982，但回放漂移 `38.29 px`，因此已移除 W8A16，仅保留 FP16 编码器。)*
-- **YOLO26s 混合 INT8（640×448，双线程 NEON 预处理）**：120 Hz 3600 帧模拟输入，HTP 推理 P50 **`1.71 ms`**，整帧 P50 **`2.44 ms`** / P95 **`2.77 ms`**，超过 `8.33 ms` 次数为 `0`。
-- **Sony A1 USB Turbo 实机联动（OnePlus 13 + YOLO26l 960 INT8）**：取景流 **`77.8–89.8 fps`**（`urb=600KB`，0 丢帧），60 次移点中位数：收帧到确认 **`13.0 ms`**，解码及分析 **`6.0 ms`**，发令到确认 **`1.0 ms`**。
+- 自由点通过 `0xD2DC` 单独移点。每 60 次成功移点输出收帧到命令确认、解码及分析、排队和发令到确认的 P50、P95。各阶段分位数不能直接相加。
+- 极速模式的提前移点计数表示每 120 个符合条件的跟踪帧中提前提交的次数。取景帧率、移点次数和镜头合焦速度是三个不同的指标。
+- 夹带坐标的 `0x92F0` 只记录请求发起时间和取帧事务耗时。机身未单独返回坐标生效时间。
 
----
+## 五、导出与构建
 
-## 五、导出模型与重新构建
+使用 JDK 17、Android SDK 35、Build Tools 35.0.0、NDK 27.3.13750724 和 `uv`。已有模型时可直接构建。重新导出 EdgeTAM 需要以下本地输入。
 
-环境要求：Linux x86_64（模型导出）、`uv`、JDK 17、Android SDK 35（`build-tools;35.0.0`）与 NDK `27.3.13750724`。
+- `.npu/edgetam/EdgeTAM_repo/` 下的 SAM2 源码与 `sam2/configs/edgetam.yaml`
+- `.npu/edgetam/edgetam.pt` 权重
+- 已导出的 `app/src/npu/assets/edgetam_prompt.onnx`，或用于提取它的 `.npu/edgetam/float/edgetam-onnx-float/encoder_onnx/encoder.onnx`
 
 ```bash
 # 1. 可选：编译 libjpeg-turbo 3.2.2 静态库（加速普通 PC Remote JPEG 解码）
@@ -64,16 +64,11 @@ mkdir -p .npu
 curl -fL https://codeload.github.com/libjpeg-turbo/libjpeg-turbo/tar.gz/refs/tags/3.2.2 -o .npu/jpeg.tar.gz
 python3 tools/build_jpeg.py .npu/jpeg.tar.gz
 
-# 2. 导出默认 4 款模型至 app/src/npu/assets/
-uv run --torch-backend cpu tools/export_npu.py                  # head_s.onnx + head_l_960.onnx
-uv run --torch-backend cpu tools/export_edgetam.py              # edgetam_* (1024) + edgetam_prompt.onnx
-uv run --torch-backend cpu tools/export_edgetam_rect.py         # edgetam768_* (768)
-uv run --torch-backend cpu tools/compact_edgetam.py             # edgetam768fast_mem_attn.onnx
+# 2. 导出三款模型到 app/src/npu/assets/
+uv run --torch-backend cpu tools/export_npu.py head_s head_l_960
+uv run --torch-backend cpu tools/export_edgetam_rect.py --size 768x512
 
-# （可选）如需启用 YOLOE 自由词，再导出至 app/src/yoloe/assets/
-# uv run --torch-backend cpu tools/export_yoloe.py
-
-# 3. 运行单测并打包精简 NPU 版 APK（默认不打 YOLOE；需 YOLOE 加 -Pyoloe=true）
+# 3. 运行测试并构建 NPU 版
 ./gradlew -Pnpu=true testDebugUnitTest assembleDebug
 ```
 

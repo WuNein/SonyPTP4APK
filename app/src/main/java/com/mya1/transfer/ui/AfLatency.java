@@ -8,6 +8,20 @@ final class AfLatency {
     volatile long returnNs = 4_000_000L;
     private final long[][] times = new long[4][60];
     private int count;
+    private long spotAnalysisNs;
+
+    // Called only on the PTP reader. Start at 8 ms for the first observations.
+    // A long inference goes back to the existing in-flight scheduling path.
+    int spotWindowMs() {
+        if (spotAnalysisNs == 0) return 8;
+        if (spotAnalysisNs > 10_000_000L) return 0;
+        return (int) (spotAnalysisNs / 1_000_000L) + 2;
+    }
+
+    void observeSpot(long processingNs) {
+        long sample = Math.min(20_000_000L, Math.max(1L, processingNs));
+        spotAnalysisNs = spotAnalysisNs == 0 ? sample : (7 * spotAnalysisNs + sample) / 8;
+    }
 
     static long horizon(long processingNs, long returnNs) {
         return horizon(processingNs, returnNs, false);

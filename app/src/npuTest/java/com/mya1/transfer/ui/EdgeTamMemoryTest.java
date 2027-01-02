@@ -7,6 +7,22 @@ import static org.junit.Assert.*;
 public class EdgeTamMemoryTest {
     private static final long MS = 1_000_000L;
 
+    @Test public void earlyPointCannotModifyConfirmedMotionOrSurviveAnOldFrame() {
+        EdgeTamMemory memory = new EdgeTamMemory();
+        memory.initConditioning(fill(EdgeTamMemory.SLOT_FLOATS,1),fill(256,11),
+                .5f,.5f,.1f,.1f,1200,0);
+        memory.setSpeed(FollowPoint.Speed.SPORT);
+        SportAim result = new SportAim();
+        assertTrue(memory.previewSpot(.52f,.5f,20*MS,16*MS,result));
+        assertFalse(memory.previewSpot(.52f,.5f,60*MS,16*MS,result));
+        assertEquals(.5f,memory.filteredX(),0f);
+        assertEquals(0,memory.ramUpdates());
+        memory.setSpeed(FollowPoint.Speed.FAST);
+        assertFalse(memory.previewSpot(.52f,.5f,20*MS,16*MS,result));
+        memory.clear();
+        assertFalse(memory.previewSpot(.52f,.5f,20*MS,16*MS,result));
+    }
+
     @Test public void compactAttentionPacksAnchorNewestDrmAndNewestRam() {
         EdgeTamMemory m = new EdgeTamMemory();
         m.initConditioning(fill(EdgeTamMemory.SLOT_FLOATS,1),fill(256,11),

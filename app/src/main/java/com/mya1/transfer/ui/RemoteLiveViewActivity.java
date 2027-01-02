@@ -109,11 +109,16 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             }
             @Override public long returnNs() {
                 LiveSession live = session;
-                return live == null ? 4_000_000L : live.latency.returnNs;
+                if (live == null) return 4_000_000L;
+                return live.turboActive && pureSpotArea(cachedFocusArea)
+                        ? live.spotLatency.returnNs : live.latency.returnNs;
             }
             @Override public boolean isTurbo() {
                 LiveSession live = session;
                 return live != null && live.turboActive;
+            }
+            @Override public boolean quickSpot() {
+                return isTurbo() && pureSpotArea(cachedFocusArea);
             }
             @Override public void onSearching() {
                 wakeTrackingSync();
@@ -399,8 +404,12 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
                         ack = app.getPtpTransport().setTouchFocusPoint(x,y,area);
                     }
                     if (receivedNs != 0) {
-                        String report = live.latency.record(receivedNs, queued, dispatch, ack);
+                        boolean spot = live.turboActive && pureSpotArea(area);
+                        AfLatency timing = spot ? live.spotLatency : live.latency;
+                        if (spot) timing.observeSpot(queued - receivedNs);
+                        String report = timing.record(receivedNs, queued, dispatch, ack);
                         if (report != null) {
+                            if (spot) report = "自由点 0xD2DC · " + report;
                             app.getDiagnosticLog().info("liveview", report);
                             if (live.turboActive) android.util.Log.i("MyA1-Turbo", report);
                         }
@@ -480,7 +489,8 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
     // a previous session can complete, but cannot publish to the new session.
     private final class LiveSession {
         final TrackingAf tracking = new TrackingAf(app.getPtpTransport()::setTrackingHalfPress);
-        long placed, retryReleaseAt;
+        volatile long placed;
+        long retryReleaseAt;
 
         void syncTracking() {
             long token = session==this ? aiPreview.lockToken() : 0;
@@ -546,6 +556,7 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         final LiveViewRetry retry = new LiveViewRetry();
 
         final AfLatency latency = new AfLatency();
+        final AfLatency spotLatency = new AfLatency();
         long lastReceivedNs;
 
         // Turbo PTP Bridge (0x92F0 H_MONI + 0x92F1 CP Page 1 AF) state
@@ -557,14 +568,14 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         private final TurboBridgeProtocol.FrameHeader[] turboHeaders = new TurboBridgeProtocol.FrameHeader[8];
         private int turboHistPos;
         private volatile TurboBridgeProtocol.FrameHeader latestTurboHeader;
-        private float lastTurboAfX, lastTurboAfY;
+        private final TurboFollow turboFollow = new TurboFollow();
         private float lastTurboBoxW = 0.12f, lastTurboBoxH = 0.14f;
-        private float turboVelX, turboVelY;
+        private long lastProposalNs;
         private long lastTurboAfNs, lastTurboAfLock;
-        private boolean turboCpProposalLive;
+        private volatile boolean turboCpProposalLive;
         // Latest-wins lock-free piggyback AF slot for zero-overhead 0x92F0 params[2..4] delivery
         private final Object pbLockObj = new Object();
-        private boolean pbPending;
+        private volatile boolean pbPending;
         private float pbX, pbY, pbBoxW, pbBoxH, pbViewX, pbViewY;
         private long pbLock, pbReceivedNs, pbQueuedNs;
 
@@ -590,7 +601,7 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
                 pbReceivedNs = receivedNs;
                 pbQueuedNs = System.nanoTime();
             }
-            commands.wake();
+            commands.signalAiDone(receivedNs);
         }
 
         void clearPiggybackAf() {
@@ -686,19 +697,11 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             int l1h = l0h / 2;
 
             long nowNs = System.nanoTime();
-            float vx = 0f, vy = 0f;
-            if (lock != 0L && lock == lastTurboAfLock && lastTurboAfNs != 0L) {
-                long dtNs = nowNs - lastTurboAfNs;
-                if (dtNs >= 5_000_000L && dtNs <= 120_000_000L) {
-                    float dtSec = dtNs * 1e-9f;
-                    vx = (x - lastTurboAfX) / dtSec;
-                    vy = (y - lastTurboAfY) / dtSec;
-                }
-            }
+            turboFollow.observe(lock, receivedNs, x, y);
+            float vx = turboFollow.vx(), vy = turboFollow.vy();
             float nbw = boxW > 0f ? boxW : 0.12f;
             float nbh = boxH > 0f ? boxH : 0.14f;
-            lastTurboAfX = x;
-            lastTurboAfY = y;
+            lastProposalNs = nowNs;
             lastTurboBoxW = nbw;
             lastTurboBoxH = nbh;
             lastTurboAfNs = nowNs;
@@ -769,35 +772,17 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
                     int modeWithFlags = turboMode | TurboBridgeProtocol.MODE_FLAG_SKIP_DUP;
                     long[] params;
                     if (hasPb || sendKeepAlive) {
-                        float ax = hasPb ? pbXNow : lastTurboAfX;
-                        float ay = hasPb ? pbYNow : lastTurboAfY;
+                        if (hasPb) {
+                            turboFollow.observe(curLock, pbRecNow, pbXNow, pbYNow);
+                            lastProposalNs = start;
+                        }
+                        long elapsed = start - lastProposalNs;
+                        float ax = hasPb ? pbXNow : turboFollow.holdX(elapsed);
+                        float ay = hasPb ? pbYNow : turboFollow.holdY(elapsed);
                         float abw = hasPb ? pbBwNow : lastTurboBoxW;
                         float abh = hasPb ? pbBhNow : lastTurboBoxH;
-                        float vx = 0f, vy = 0f;
-                        if (hasPb && curLock == lastTurboAfLock && lastTurboAfNs != 0L) {
-                            long dtNs = start - lastTurboAfNs;
-                            if (dtNs >= 5_000_000L && dtNs <= 120_000_000L) {
-                                float dtSec = dtNs * 1e-9f;
-                                float instVx = (ax - lastTurboAfX) / dtSec;
-                                float instVy = (ay - lastTurboAfY) / dtSec;
-                                // Reversal-safe EMA: instant zero on stop/turn, smooth lead during panning
-                                turboVelX = (instVx * turboVelX < 0f) ? 0f : (0.45f * turboVelX + 0.55f * instVx);
-                                turboVelY = (instVy * turboVelY < 0f) ? 0f : (0.45f * turboVelY + 0.55f * instVy);
-                                vx = turboVelX;
-                                vy = turboVelY;
-                            } else {
-                                turboVelX = turboVelY = 0f;
-                            }
-                        } else if (!hasPb) {
-                            turboVelX *= 0.5f;
-                            turboVelY *= 0.5f;
-                            vx = turboVelX;
-                            vy = turboVelY;
-                        } else {
-                            turboVelX = turboVelY = 0f;
-                        }
-                        lastTurboAfX = ax;
-                        lastTurboAfY = ay;
+                        float vx = hasPb ? turboFollow.vx() : 0f;
+                        float vy = hasPb ? turboFollow.vy() : 0f;
                         lastTurboBoxW = abw;
                         lastTurboBoxH = abh;
                         lastTurboAfNs = start;
@@ -821,14 +806,19 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
                     retry.success();
 
                     if (hasPb) {
-                        // Piggyback AF was delivered to camera inside the 0x92F0 command header
-                        // (before pixels streamed); record honest latency & update reticle!
-                        long estAckNs = Math.min(doneNs, dispatchNs + 1_000_000L);
+                        // 0x92F0 has no separate AF acknowledgement. Measure submission and
+                        // the full frame transaction separately from standalone AF commands.
                         if (pbRecNow != 0L) {
-                            String report = latency.record(pbRecNow, pbQNow, dispatchNs, estAckNs);
+                            long waitNs = Math.min(25_000_000L, dispatchNs - pbQNow);
+                            latency.returnNs += (waitNs - latency.returnNs) / 8;
+                            String report = turboFollow.record(pbRecNow, pbQNow, dispatchNs, doneNs);
                             if (report != null) {
                                 app.getDiagnosticLog().info("liveview", report);
-                                android.util.Log.i("MyA1-Turbo", report);
+                                var h = slice == null ? null : slice.header();
+                                android.util.Log.i("MyA1-Turbo", h == null ? report : report + String.format(Locale.US,
+                                        " · seq=%d tx=(%.4f,%.4f) RT=%b raw=(%d,%d,%d,%d) inj=%d",
+                                        h.moniSeq(), pbXNow, pbYNow, h.isRtActive(), h.rtRawX(), h.rtRawY(),
+                                        h.rtRawW(), h.rtRawH(), h.rtAfInj()));
                             }
                         }
                         final float fx = pbXNow, fy = pbYNow, fvx = pbVxNow, fvy = pbVyNow;
@@ -962,9 +952,17 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
                     justReceived = delay == 0;
                     if (justReceived) {
                         if (turboActive) {
-                            // Predictive AF yield for Spot 0xD2DC (and first-lock 0x92F1): wait briefly
-                            // only when AI is nearly done so non-piggybacked commands have ~0 ms queue wait.
-                            if (commands.size() == 0 && !canPiggybackCpAf(cachedFocusArea, aiPreview.lockToken())) {
+                            long token = aiPreview.lockToken();
+                            int spotMs = pureSpotArea(cachedFocusArea) && token != 0
+                                    ? (aiPreview.quickSpotReady() ? 6 : spotLatency.spotWindowMs()) : 0;
+                            if (spotMs > 0) {
+                                // A freshly published frame is often still decoding, with no
+                                // inference in flight. Give D2DC priority before another USB read.
+                                commands.awaitAfWindow(lastReceivedNs, spotMs);
+                            } else if (canPiggybackCpAf(cachedFocusArea, token)) {
+                                int budget = turboFollow.windowMs(lastReceivedNs);
+                                if (!pbPending && budget > 0) commands.awaitAfWindow(lastReceivedNs, budget);
+                            } else if (commands.size() == 0) {
                                 int tw = aiPreview.turboAfWaitMs(turboWaitFrameNs);
                                 if (tw > 0) {
                                     commands.awaitAfWindowFromNow(turboWaitFrameNs[0], tw);

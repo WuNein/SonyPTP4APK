@@ -17,10 +17,9 @@ android {
         applicationId "com.mya1.transfer"
         minSdk 26
         targetSdk 35
-        versionCode 3
-        versionName "1.2.0"
+        versionCode 4
+        versionName "1.2.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField "boolean", "ENABLE_YOLOE", "false"
     }
 
     compileOptions {
@@ -117,9 +116,7 @@ if (p010Ndk.isDirectory()) {
 }
 
 // Optional Snapdragon 8 Elite / 8 Elite Gen 5 build. Keep the ordinary APK free of QNN libraries.
-// Pass -Pnpu=true -Pyoloe=true to also bundle optional YOLOE-26l open-vocabulary assets (~118 MB).
 def npu = providers.gradleProperty("npu").orNull == "true"
-def yoloe = npu && providers.gradleProperty("yoloe").orNull == "true"
 android.sourceSets.main.java.srcDir(npu ? "src/npu/java" : "src/plain/java")
 if (npu) {
     if (!p010Ndk.isDirectory()) throw new GradleException("NPU build requires NDK 27.3.13750724")
@@ -128,12 +125,8 @@ if (npu) {
             minSdk 31
             applicationIdSuffix ".npu"
             ndk { abiFilters "arm64-v8a" }
-            buildConfigField "boolean", "ENABLE_YOLOE", yoloe.toString()
         }
-        sourceSets.main.assets.srcDir("src/npu/assets")
-        if (yoloe) {
-            sourceSets.main.assets.srcDir("src/yoloe/assets")
-        }
+        sourceSets.main.assets.srcDir(layout.buildDirectory.dir("generated/npuAssets"))
         androidResources { noCompress += ["onnx"] }
         sourceSets.test.java.srcDir("src/npuTest/java")
         packagingOptions {
@@ -156,24 +149,23 @@ if (npu) {
 }
 
 if (npu) {
-    def models = [
-        "head_s", "head_l_960",
-        "edgetam_encoder", "edgetam_prompt", "edgetam_mem_enc", "edgetam_decoder", "edgetam_mem_attn",
-        "edgetam768_encoder", "edgetam768_mem_enc", "edgetam768_decoder", "edgetam768fast_mem_attn"
-    ].collect { file("src/npu/assets/${it}.onnx") }
-    def yoloeModels = [
-        "yoloe26l_960_int8", "yoloe_clip_text", "yoloe26l_reprta"
-    ].collect { file("src/yoloe/assets/${it}.onnx") }
+    // Stage only the three shipped models. Local experiments may share the source directory.
+    def shippedAssets = [
+        "head_s.onnx", "head_l_960.onnx",
+        "edgetam512_encoder.onnx", "edgetam512_decoder.onnx",
+        "edgetam512_mem_enc.onnx", "edgetam512_mem_attn.onnx",
+        "edgetam_prompt.onnx", "edgetam_no_obj_ptr.bin", "bus.jpg", "jpeg-notice.txt"
+    ]
+    def sourceDir = file("src/npu/assets")
+    def stageAssets = tasks.register("stageNpuAssets", Sync) {
+        from(sourceDir) { include shippedAssets }
+        into layout.buildDirectory.dir("generated/npuAssets")
+    }
     tasks.named("preBuild").configure {
+        dependsOn stageAssets
         doFirst {
-            if (!models.every { it.isFile() }
-                    || !file("src/npu/assets/edgetam_no_obj_ptr.bin").isFile()) {
-                throw new GradleException("Missing HTP model or EdgeTAM assets. Run tools/export_*.py first.")
-            }
-            if (yoloe && (!yoloeModels.every { it.isFile() }
-                    || !file("src/yoloe/assets/clip_bpe.bin").isFile())) {
-                throw new GradleException("Missing optional YOLOE assets in src/yoloe/assets/. Run tools/export_yoloe.py first.")
-            }
+            def missing = shippedAssets.findAll { !new File(sourceDir, it).isFile() }
+            if (missing) throw new GradleException("Missing NPU assets: " + missing.join(", ") + ". See NPU.md.")
         }
     }
 }
