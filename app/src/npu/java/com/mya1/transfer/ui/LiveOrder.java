@@ -14,12 +14,17 @@ final class LiveOrder<T,R> {
     private boolean closed;
     private int replaced, late;
 
-    LiveOrder(long startedNs) { offered=committed=startedNs; }
+    private final java.util.function.Consumer<T> drop;
+    LiveOrder(long startedNs) { this(startedNs, ignored -> {}); }
+    LiveOrder(long startedNs, java.util.function.Consumer<T> drop) {
+        offered=committed=startedNs;
+        this.drop=drop;
+    }
 
     synchronized boolean offer(T image,long receivedNs) {
         if (closed || receivedNs<=offered) return false;
         offered=receivedNs;
-        if (pending!=null) replaced++;
+        if (pending!=null) { replaced++; drop.accept(pending.image()); }
         pending=new Frame<>(image,receivedNs);
         return true;
     }
@@ -56,6 +61,7 @@ final class LiveOrder<T,R> {
 
     synchronized void close() {
         closed=true;
+        if (pending!=null) drop.accept(pending.image());
         pending=null;
         ready=null;
     }

@@ -1,0 +1,11 @@
+beforeProject { project ->
+    if (project.path == ":app") {
+        project.pluginManager.withPlugin("com.android.application") {
+            project.android.buildTypes.debug.applicationIdSuffix = ".lab"
+            project.android.sourceSets.main.java.exclude("com/mya1/transfer/ui/LiveJpeg.java")
+            project.android.sourceSets.debug.java.srcDir(project.rootProject.file(".npu/planes/java"))
+            project.android.sourceSets.debug.jniLibs.srcDir(project.rootProject.file(".npu/planes/libs"))
+            project.android.sourceSets.debug.res.srcDir(project.rootProject.file(".npu/pad-res"))
+        }
+    }
+}

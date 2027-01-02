@@ -1,7 +1,9 @@
-"""Export dynamic-prompt YOLOE-26s (HTP v79) + MobileCLIP2-B text encoder for Android.
+"""Export dynamic-prompt YOLOE-26 (HTP v79) + MobileCLIP2-B + reprta text encoder for Android.
 
-Run with:
-    uv run --torch-backend cpu tools/export_yoloe.py
+Examples:
+    uv run tools/export_yoloe.py
+    uv run tools/export_yoloe.py --size l --imgsz 640 960 --quant w8a16
+    uv run tools/export_yoloe.py --size s --reprta-only
 """
 # /// script
 # requires-python = ">=3.12,<3.13"
@@ -9,11 +11,17 @@ Run with:
 #   "ultralytics==8.4.265", "onnx==1.24.0", "onnxruntime==1.32.0",
 #   "onnxruntime-qnn==2.9.0", "onnxslim==0.1.101",
 #   "torch==2.16.0", "torchvision==0.29.2",
+#   "clip @ git+https://github.com/ultralytics/CLIP.git",
 # ]
 # ///
+import argparse
 import os
 import shutil
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / ".npu" / "ultralytics_cfg"))
+
 import cv2
 import numpy as np
 import onnx
@@ -30,18 +38,16 @@ from onnxruntime.quantization.execution_providers.qnn import get_qnn_qdq_config
 from onnxruntime.quantization.shape_inference import quant_pre_process
 from ultralytics import YOLOE
 from ultralytics.nn.text_model import MobileCLIPTS
-from ultralytics.utils import QNN_HTP_TARGETS
+from ultralytics.utils import QNN_HTP_TARGETS, SETTINGS
 from ultralytics.utils.downloads import attempt_download_asset
 from ultralytics.utils.export.qnn import qnn_session
 
-ROOT = Path(__file__).resolve().parents[1]
 NPU_CACHE = ROOT / ".npu"
 WORK = NPU_CACHE / "yoloe_work"
-ASSETS = ROOT / "app/src/npu/assets"
+ASSETS = ROOT / "app/src/yoloe/assets"
+SETTINGS["datasets_dir"] = str(NPU_CACHE / "datasets")
 
-IMG_H, IMG_W = 448, 640
 MAX_CLASSES = 16
-ANCHORS = (IMG_H // 32) * (IMG_W // 32) * 21  # 5880
 
 
 class CleanMobileClip2Text(nn.Module):
@@ -112,7 +118,21 @@ class CleanMobileClip2Text(nn.Module):
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         x = self.forward_clip(tokens)
+        if self.reprta is None:
+            return x
         x = self.reprta(x.unsqueeze(1)).squeeze(1)
+        return F.normalize(x, dim=-1, p=2)
+
+
+class ReprtaHead(nn.Module):
+    """Lightweight per-scale YOLOE reprta projection + L2 norm: (1, 512) -> (1, 512)."""
+
+    def __init__(self, reprta: nn.Module):
+        super().__init__()
+        self.reprta = reprta
+
+    def forward(self, clip_emb: torch.Tensor) -> torch.Tensor:
+        x = self.reprta(clip_emb.unsqueeze(1)).squeeze(1)
         return F.normalize(x, dim=-1, p=2)
 
 
@@ -147,15 +167,16 @@ def fuse_conv_bn_scale(conv: nn.Conv2d, bn: nn.BatchNorm2d, scale: float) -> nn.
     return fused
 
 
-class DynamicYoloe26sDetect(nn.Module):
-    """NHWC RGB [0,1] + dynamic TPE (1, 16, 512) -> [1, 4 + 16, 5880] detection head only."""
+class DynamicYoloe26Detect(nn.Module):
+    """NHWC RGB [0,1] + dynamic TPE (1, 16, 512) -> [1, 4 + 16, anchors] detection head only."""
 
-    def __init__(self, yoloe_model):
+    def __init__(self, yoloe_model, img_h: int, img_w: int):
         super().__init__()
         self.layers = nn.ModuleList(list(yoloe_model.model[:-1]))
         self.save = list(yoloe_model.save)
         head = yoloe_model.model[-1]
         assert head.reg_max == 1, f"Expected reg_max=1, got {head.reg_max}"
+        self.head_from = list(head.f) if isinstance(head.f, (list, tuple)) else [16, 19, 22]
 
         self.nl = head.nl
         self.cv2 = head.cv2
@@ -170,21 +191,21 @@ class DynamicYoloe26sDetect(nn.Module):
             biases.append(bn_head.bias.detach().float().clone())
         self.cls_bias = nn.ParameterList([nn.Parameter(b, requires_grad=False) for b in biases])
 
-        # Precompute static anchors & strides for (IMG_H, IMG_W)
+        # Precompute static anchors & strides for (img_h, img_w)
         strides = head.stride.detach().float()
         anchor_pts, stride_vals = [], []
         for s in strides:
-            gh, gw = int(IMG_H // s.item()), int(IMG_W // s.item())
+            gh, gw = int(img_h // s.item()), int(img_w // s.item())
             sy = torch.arange(gh, dtype=torch.float32) + 0.5
             sx = torch.arange(gw, dtype=torch.float32) + 0.5
             gy, gx = torch.meshgrid(sy, sx, indexing="ij")
             anchor_pts.append(torch.stack((gx, gy), dim=-1).view(-1, 2))
             stride_vals.append(torch.full((gh * gw, 1), s.item(), dtype=torch.float32))
-        self.register_buffer("anchors", torch.cat(anchor_pts, dim=0).transpose(0, 1).unsqueeze(0))  # (1, 2, 5880)
-        self.register_buffer("strides", torch.cat(stride_vals, dim=0).transpose(0, 1).unsqueeze(0))  # (1, 1, 5880)
+        self.register_buffer("anchors", torch.cat(anchor_pts, dim=0).transpose(0, 1).unsqueeze(0))
+        self.register_buffer("strides", torch.cat(stride_vals, dim=0).transpose(0, 1).unsqueeze(0))
 
     def forward(self, images: torch.Tensor, tpe: torch.Tensor) -> torch.Tensor:
-        # images: (1, 448, 640, 3) float32 in [0, 1] -> NCHW
+        # images: (1, img_h, img_w, 3) float32 in [0, 1] -> NCHW
         x = images.permute(0, 3, 1, 2)
         y = []
         for m in self.layers:
@@ -192,7 +213,7 @@ class DynamicYoloe26sDetect(nn.Module):
                 x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]
             x = m(x)
             y.append(x if m.i in self.save else None)
-        feats = [y[j] for j in [16, 19, 22]]  # P3, P4, P5 inputs to layer 23
+        feats = [y[j] for j in self.head_from]
 
         boxes_list, scores_list = [], []
         for i in range(self.nl):
@@ -268,18 +289,18 @@ def use_rgb_bytes(path: Path):
     onnx.save(model, str(path))
 
 
-def letterbox_rgb_float(img_path: Path) -> np.ndarray:
+def letterbox_rgb_float(img_path: Path, img_h: int, img_w: int) -> np.ndarray:
     bgr = cv2.imread(str(img_path))
     assert bgr is not None, f"Failed to read {img_path}"
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     h, w = rgb.shape[:2]
-    scale = min(IMG_W / w, IMG_H / h)
+    scale = min(img_w / w, img_h / h)
     nw, nh = int(round(w * scale)), int(round(h * scale))
     resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
-    canvas = np.full((IMG_H, IMG_W, 3), 114, dtype=np.uint8)
-    py, px = (IMG_H - nh) // 2, (IMG_W - nw) // 2
+    canvas = np.full((img_h, img_w, 3), 114, dtype=np.uint8)
+    py, px = (img_h - nh) // 2, (img_w - nw) // 2
     canvas[py : py + nh, px : px + nw] = resized
-    return (canvas.astype(np.float32) / 255.0)[None, ...]  # (1, 448, 640, 3)
+    return (canvas.astype(np.float32) / 255.0)[None, ...]
 
 
 def compress_text_encoder(fp32_path: Path, out_path: Path):
@@ -335,39 +356,64 @@ def compress_text_encoder(fp32_path: Path, out_path: Path):
     onnx.save(m, str(out_path))
 
 
-def export_text_encoder(yoloe_wrapper_model) -> tuple[Path, MobileCLIPTS]:
-    print("=== [1/3] Exporting MobileCLIP2-B + YOLOE reprta text encoder ===")
+def export_text_encoders(yoloe_wrapper_model, size: str) -> tuple[Path, Path, MobileCLIPTS]:
+    print(f"=== [1/3] Exporting shared MobileCLIP2-B + YOLOE-26{size} reprta ===")
     clip_ts = NPU_CACHE / "mobileclip2_b.ts"
     if not clip_ts.is_file():
         clip_ts = Path(attempt_download_asset("mobileclip2_b.ts"))
     ts = MobileCLIPTS(torch.device("cpu"), weight=str(clip_ts))
     head = yoloe_wrapper_model.model[-1]
-    text_mod = CleanMobileClip2Text(ts.encoder, head.reprta).eval()
+
+    clip_mod = CleanMobileClip2Text(ts.encoder, None).eval()
+    reprta_mod = ReprtaHead(head.reprta).eval()
+    full_mod = CleanMobileClip2Text(ts.encoder, head.reprta).eval()
 
     sample_tokens = ts.tokenize(["race car"]).to(torch.int32)  # (1, 77)
     with torch.no_grad():
         ref_clip = ts.encoder(sample_tokens).float()
-        got_clip = text_mod.forward_clip(sample_tokens)
+        got_clip = clip_mod(sample_tokens)
         clip_err = (ref_clip - got_clip).abs().max().item()
         print(f"Reconstructed MobileCLIP2-B max abs diff vs TorchScript: {clip_err:.2e}")
         assert clip_err < 1e-4, f"Mismatch in reconstructed MobileCLIP2-B: {clip_err}"
 
-    fp32_path = WORK / "yoloe26s_text_fp32.onnx"
-    q8_path = ASSETS / "yoloe26s_text.onnx"
+    clip_q8_path = ASSETS / "yoloe_clip_text.onnx"
+    if not clip_q8_path.is_file():
+        clip_fp32_path = WORK / "yoloe_clip_text_fp32.onnx"
+        with torch.no_grad():
+            torch.onnx.export(
+                clip_mod,
+                (sample_tokens,),
+                str(clip_fp32_path),
+                input_names=["tokens"],
+                output_names=["clip_emb"],
+                opset_version=18,
+                do_constant_folding=True,
+                dynamo=False,
+            )
+        compress_text_encoder(clip_fp32_path, clip_q8_path)
+        print(f"Shared CLIP text encoder saved: {clip_q8_path} ({clip_q8_path.stat().st_size / 1e6:.1f} MB)")
+    else:
+        print(f"Reusing shared CLIP text encoder: {clip_q8_path} ({clip_q8_path.stat().st_size / 1e6:.1f} MB)")
 
+    reprta_path = ASSETS / f"yoloe26{size}_reprta.onnx"
     with torch.no_grad():
         torch.onnx.export(
-            text_mod,
-            (sample_tokens,),
-            str(fp32_path),
-            input_names=["tokens"],
+            reprta_mod,
+            (got_clip,),
+            str(reprta_path),
+            input_names=["clip_emb"],
             output_names=["tpe"],
             opset_version=18,
             do_constant_folding=True,
             dynamo=False,
         )
-
-    compress_text_encoder(fp32_path, q8_path)
+    rm = onnx.load(str(reprta_path))
+    rm.ir_version = min(rm.ir_version, 10)
+    for op in rm.opset_import:
+        if not op.domain and op.version > 18:
+            op.version = 18
+    onnx.save(rm, str(reprta_path))
+    print(f"Reprta head saved: {reprta_path} ({reprta_path.stat().st_size / 1e6:.2f} MB)")
 
     # Copy CLIP BPE vocab to assets
     import clip
@@ -376,8 +422,9 @@ def export_text_encoder(yoloe_wrapper_model) -> tuple[Path, MobileCLIPTS]:
     bpe_dst = ASSETS / "clip_bpe.bin"
     shutil.copy2(bpe_src, bpe_dst)
 
-    # Verify cosine similarity between PyTorch FP32 and Android INT8 ONNX
-    sess = ort.InferenceSession(str(q8_path), providers=["CPUExecutionProvider"])
+    # Verify cosine similarity between PyTorch FP32 and 2-stage Android ONNX (INT8 CLIP + FP32 reprta)
+    clip_sess = ort.InferenceSession(str(clip_q8_path), providers=["CPUExecutionProvider"])
+    reprta_sess = ort.InferenceSession(str(reprta_path), providers=["CPUExecutionProvider"])
     test_words = [
         "race car", "car", "helmet", "headlight", "wheel", "person", "bus",
         "bird", "dog", "airplane", "motorcycle", "rear wing", "windshield",
@@ -387,14 +434,14 @@ def export_text_encoder(yoloe_wrapper_model) -> tuple[Path, MobileCLIPTS]:
     with torch.no_grad():
         for w in test_words:
             tok = ts.tokenize([w]).to(torch.int32)
-            ref = text_mod(tok).numpy()[0]
-            got = sess.run(None, {"tokens": tok.numpy()})[0][0]
+            ref = full_mod(tok).numpy()[0]
+            c = clip_sess.run(None, {"tokens": tok.numpy()})[0]
+            got = reprta_sess.run(None, {"clip_emb": c})[0][0]
             sim = float(np.dot(ref, got) / (np.linalg.norm(ref) * np.linalg.norm(got)))
             sims.append(sim)
-    print(f"Text encoder saved: {q8_path} ({q8_path.stat().st_size / 1e6:.1f} MB)")
-    print(f"Cosine similarity FP32 vs INT8 across {len(test_words)} prompts: min={min(sims):.5f}, mean={np.mean(sims):.5f}")
+    print(f"Cosine similarity FP32 vs split ONNX across {len(test_words)} prompts: min={min(sims):.5f}, mean={np.mean(sims):.5f}")
     assert min(sims) > 0.985, f"Text encoder quantization degraded too much: min sim={min(sims)}"
-    return q8_path, ts
+    return clip_q8_path, reprta_path, ts
 
 
 class MultiInputCalibReader(CalibrationDataReader):
@@ -405,36 +452,47 @@ class MultiInputCalibReader(CalibrationDataReader):
         return next(self._iter, None)
 
 
-def export_vision_qnn(yoloe_wrapper_model, text_onnx: Path, ts: MobileCLIPTS):
-    print("=== [2/3] Exporting Dynamic 2-Input YOLOE-26s Detection ONNX ===")
+def export_vision_qnn(yoloe_wrapper_model, clip_onnx: Path, reprta_onnx: Path, ts: MobileCLIPTS,
+                      size: str, img_h: int, img_w: int, quant: str):
+    if (img_h, img_w) == (448, 640):
+        tag = f"yoloe26{size}"
+        final_onnx = ASSETS / f"{tag}_qnn.onnx"
+    elif quant == "mixed":
+        tag = f"yoloe26{size}_{img_w}_int8"
+        final_onnx = ASSETS / f"{tag}.onnx"
+    else:
+        tag = f"yoloe26{size}_{img_w}"
+        final_onnx = ASSETS / f"{tag}_qnn.onnx"
+    print(f"=== [2/3] Exporting Dynamic 2-Input {tag} ({img_w}x{img_h}, {quant}) Detection ONNX ===")
     yoloe_wrapper_model.eval()
     yoloe_wrapper_model.fuse()
-    vision = DynamicYoloe26sDetect(yoloe_wrapper_model).eval()
+    vision = DynamicYoloe26Detect(yoloe_wrapper_model, img_h, img_w).eval()
 
-    # Numerical equivalence check vs Ultralytics native YOLOE on bus.jpg!
-    text_sess = ort.InferenceSession(str(text_onnx), providers=["CPUExecutionProvider"])
+    clip_sess = ort.InferenceSession(str(clip_onnx), providers=["CPUExecutionProvider"])
+    reprta_sess = ort.InferenceSession(str(reprta_onnx), providers=["CPUExecutionProvider"])
 
     def encode_prompts(words: list[str]) -> np.ndarray:
         arr = np.zeros((1, MAX_CLASSES, 512), dtype=np.float32)
         for i, w in enumerate(words[:MAX_CLASSES]):
             tok = ts.tokenize([w]).to(torch.int32).numpy()
-            arr[0, i] = text_sess.run(None, {"tokens": tok})[0][0]
+            c = clip_sess.run(None, {"tokens": tok})[0]
+            arr[0, i] = reprta_sess.run(None, {"clip_emb": c})[0][0]
         return arr
 
-    bus_img = letterbox_rgb_float(ASSETS / "bus.jpg")
+    bus_img = letterbox_rgb_float(ASSETS / "bus.jpg", img_h, img_w)
     bus_prompts = ["bus", "person", "wheel", "headlight", "windshield", "tie"]
     bus_tpe = encode_prompts(bus_prompts)
 
     with torch.no_grad():
-        pt_out = vision(torch.from_numpy(bus_img), torch.from_numpy(bus_tpe)).numpy()[0]  # (20, 5880)
-    print("PyTorch wrapper top scores on bus.jpg:")
+        pt_out = vision(torch.from_numpy(bus_img), torch.from_numpy(bus_tpe)).numpy()[0]
+    print(f"PyTorch wrapper top scores on bus.jpg (shape={pt_out.shape}):")
     for ci, name in enumerate(bus_prompts):
         s = pt_out[4 + ci]
         print(f"  [{ci}] {name:12s}: max_conf={s.max():.3f}, count>=0.30={(s >= 0.30).sum()}")
     unused_max = pt_out[4 + len(bus_prompts) :].max()
     print(f"  unused zero-slots max score: {unused_max:.6f}")
 
-    raw_onnx = WORK / "yoloe26s_det_fp32.onnx"
+    raw_onnx = WORK / f"{tag}_det_fp32.onnx"
     with torch.no_grad():
         torch.onnx.export(
             vision,
@@ -447,23 +505,24 @@ def export_vision_qnn(yoloe_wrapper_model, text_onnx: Path, ts: MobileCLIPTS):
             dynamo=False,
         )
 
-    print("=== [3/3] Quantizing (Mixed INT8 Backbone + QUInt16 Head/TPE) & Compiling QNN HTP v79 ===")
-    pre_onnx = WORK / "yoloe26s_det_pre.onnx"
-    qdq_onnx = WORK / "yoloe26s_det_qdq.onnx"
-    ctx_onnx = WORK / "yoloe26s_det_ctx.onnx"
-    final_onnx = ASSETS / "yoloe26s_qnn.onnx"
+    print(f"=== [3/3] Quantizing ({quant}) & Compiling QNN HTP v79 ===")
+    pre_onnx = WORK / f"{tag}_det_pre.onnx"
+    qdq_onnx = WORK / f"{tag}_det_qdq.onnx"
+    ctx_onnx = WORK / f"{tag}_det_ctx.onnx"
 
     quant_pre_process(str(raw_onnx), str(pre_onnx))
 
-    # Gather calibration images (coco8 + coco128 subset if present + bus.jpg)
+    # Gather calibration images (coco128 / coco8 + bus.jpg)
     img_paths = [ASSETS / "bus.jpg"]
     for cand_dir in (
-        ROOT.parent / "datasets" / "coco8" / "images" / "train",
-        ROOT.parent / "datasets" / "coco8" / "images" / "val",
+        NPU_CACHE / "datasets" / "coco128" / "images" / "train2017",
+        NPU_CACHE / "datasets" / "coco8" / "images" / "train",
+        NPU_CACHE / "datasets" / "coco8" / "images" / "val",
         ROOT.parent / "datasets" / "coco128" / "images" / "train2017",
+        ROOT.parent / "datasets" / "coco8" / "images" / "train",
     ):
         if cand_dir.is_dir():
-            img_paths.extend(sorted(cand_dir.glob("*.jpg"))[:24])
+            img_paths.extend(sorted(cand_dir.glob("*.jpg"))[:28])
     img_paths = img_paths[:28]
     print(f"Calibration images: {len(img_paths)}")
 
@@ -472,7 +531,7 @@ def export_vision_qnn(yoloe_wrapper_model, text_onnx: Path, ts: MobileCLIPTS):
          "motorcycle", "truck", "bus", "tire", "driver", "flag", "cone", "barrier"],
         ["person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
          "bird", "cat", "dog", "horse", "backpack", "umbrella", "handbag", "tie"],
-        ["bus", "person", "wheel", "headlight", "windshield", "tie"],  # partially zero-padded!
+        ["bus", "person", "wheel", "headlight", "windshield", "tie"],
         ["formula 1 car", "gt race car", "sports car", "racing helmet", "car front", "tail light",
          "exhaust", "cockpit", "pit crew", "camera", "lens", "phone", "laptop", "chair", "bottle", "cup"],
     ]
@@ -480,49 +539,56 @@ def export_vision_qnn(yoloe_wrapper_model, text_onnx: Path, ts: MobileCLIPTS):
 
     calib_samples = []
     for idx, p in enumerate(img_paths):
-        im = letterbox_rgb_float(p)
+        im = letterbox_rgb_float(p, img_h, img_w)
         tpe = encoded_sets[idx % len(encoded_sets)]
         calib_samples.append({"images": im, "tpe": tpe})
-    # Also include explicit 0/1 corner images so RGB input scale stays exact 1/255 with zero_point 0
-    zeros_im = np.zeros((1, IMG_H, IMG_W, 3), dtype=np.float32)
-    ones_im = np.ones((1, IMG_H, IMG_W, 3), dtype=np.float32)
+    zeros_im = np.zeros((1, img_h, img_w, 3), dtype=np.float32)
+    ones_im = np.ones((1, img_h, img_w, 3), dtype=np.float32)
     calib_samples.append({"images": zeros_im, "tpe": encoded_sets[0]})
     calib_samples.append({"images": ones_im, "tpe": encoded_sets[1]})
 
-    # Override head + tpe + contrastive MatMul + box decode to QUInt16 for high open-vocab precision
-    pre_model = onnx.load(str(pre_onnx))
-    overrides = {
-        "tpe": [{"quant_type": QuantType.QUInt16}],
-        "output0": [{"quant_type": QuantType.QUInt16}],
-    }
-    for node in pre_model.graph.node:
-        # Keep everything outside backbone/neck layers (0..22) in QUInt16
-        is_backbone = node.name.startswith("/layers.")
-        if not is_backbone and node.op_type not in ("Constant", "Shape", "Transpose"):
-            for out in node.output:
-                if out:
-                    overrides[out] = [{"quant_type": QuantType.QUInt16}]
-            for inp in node.input:
-                if inp == "tpe":
-                    overrides[inp] = [{"quant_type": QuantType.QUInt16}]
-    print(f"QUInt16 override tensors: {len(overrides)}")
+    if quant == "w8a16":
+        qdq_config = get_qnn_qdq_config(
+            str(pre_onnx),
+            MultiInputCalibReader(calib_samples),
+            activation_type=QuantType.QUInt16,
+            weight_type=QuantType.QUInt8,
+            per_channel=True,
+        )
+        quantize(str(pre_onnx), str(qdq_onnx), qdq_config)
+        qdq_sess = ort.InferenceSession(str(qdq_onnx), providers=["CPUExecutionProvider"])
+        qdq_out = qdq_sess.run(None, {"images": bus_img, "tpe": bus_tpe})[0][0]
+    else:
+        pre_model = onnx.load(str(pre_onnx))
+        overrides = {
+            "tpe": [{"quant_type": QuantType.QUInt16}],
+            "output0": [{"quant_type": QuantType.QUInt16}],
+        }
+        for node in pre_model.graph.node:
+            is_backbone = node.name.startswith("/layers.")
+            if not is_backbone and node.op_type not in ("Constant", "Shape", "Transpose"):
+                for out in node.output:
+                    if out:
+                        overrides[out] = [{"quant_type": QuantType.QUInt16}]
+                for inp in node.input:
+                    if inp == "tpe":
+                        overrides[inp] = [{"quant_type": QuantType.QUInt16}]
+        print(f"QUInt16 override tensors: {len(overrides)}")
+        qdq_config = get_qnn_qdq_config(
+            str(pre_onnx),
+            MultiInputCalibReader(calib_samples),
+            activation_type=QuantType.QUInt8,
+            weight_type=QuantType.QUInt8,
+            per_channel=True,
+            init_overrides=overrides,
+        )
+        quantize(str(pre_onnx), str(qdq_onnx), qdq_config)
+        use_rgb_bytes(qdq_onnx)
+        qdq_sess = ort.InferenceSession(str(qdq_onnx), providers=["CPUExecutionProvider"])
+        bus_u8 = np.clip(np.round(bus_img * 255.0), 0, 255).astype(np.uint8)
+        qdq_out = qdq_sess.run(None, {"images": bus_u8, "tpe": bus_tpe})[0][0]
 
-    qdq_config = get_qnn_qdq_config(
-        str(pre_onnx),
-        MultiInputCalibReader(calib_samples),
-        activation_type=QuantType.QUInt8,
-        weight_type=QuantType.QUInt8,
-        per_channel=True,
-        init_overrides=overrides,
-    )
-    quantize(str(pre_onnx), str(qdq_onnx), qdq_config)
-    use_rgb_bytes(qdq_onnx)
-
-    # Verify QDQ simulation accuracy on bus.jpg before HTP compile!
-    qdq_sess = ort.InferenceSession(str(qdq_onnx), providers=["CPUExecutionProvider"])
-    bus_u8 = np.clip(np.round(bus_img * 255.0), 0, 255).astype(np.uint8)
-    qdq_out = qdq_sess.run(None, {"images": bus_u8, "tpe": bus_tpe})[0][0]
-    print("QDQ INT8/16 simulated top scores on bus.jpg:")
+    print(f"QDQ ({quant}) simulated top scores on bus.jpg:")
     for ci, name in enumerate(bus_prompts):
         s = qdq_out[4 + ci]
         print(f"  [{ci}] {name:12s}: max_conf={s.max():.3f}, count>=0.30={(s >= 0.30).sum()}")
@@ -557,14 +623,23 @@ def export_vision_qnn(yoloe_wrapper_model, text_onnx: Path, ts: MobileCLIPTS):
             op.version = 18
     onnx.checker.check_model(ctx_model)
     onnx.save(ctx_model, str(final_onnx))
-    print(f"SUCCESS! Saved Android HTP v79 YOLOE-26s to {final_onnx} ({final_onnx.stat().st_size / 1e6:.1f} MB)")
+    print(f"SUCCESS! Saved Android HTP v79 {tag} to {final_onnx} ({final_onnx.stat().st_size / 1e6:.1f} MB)")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--size", choices=("s", "m", "l"), default="l")
+    parser.add_argument("--imgsz", nargs=2, type=int, default=[640, 960], metavar=("H", "W"))
+    parser.add_argument("--quant", choices=("mixed", "w8a16"), default="mixed")
+    parser.add_argument("--reprta-only", action="store_true")
+    args = parser.parse_args()
+
     NPU_CACHE.mkdir(parents=True, exist_ok=True)
     WORK.mkdir(parents=True, exist_ok=True)
     os.chdir(NPU_CACHE)
-    m = YOLOE("yoloe-26s-seg.pt")
+    m = YOLOE(f"yoloe-26{args.size}-seg.pt")
     os.chdir(WORK)
-    text_onnx, ts = export_text_encoder(m.model)
-    export_vision_qnn(m.model, text_onnx, ts)
+    clip_onnx, reprta_onnx, ts = export_text_encoders(m.model, args.size)
+    if not args.reprta_only:
+        export_vision_qnn(m.model, clip_onnx, reprta_onnx, ts,
+                          args.size, args.imgsz[0], args.imgsz[1], args.quant)

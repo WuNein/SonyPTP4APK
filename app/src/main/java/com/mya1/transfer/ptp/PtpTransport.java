@@ -98,6 +98,8 @@ public final class PtpTransport {
 
     private static final int USB_BULK_CHUNK_BYTES =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? 256 * 1024 : 16 * 1024;
+    private static final int USB_LIVE_SINGLE_URB_BYTES =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? 600 * 1024 : 16 * 1024;
     private static final int PIPELINE_DEPTH = 4; // 4 x 256 KiB = 1 MiB in-flight USB 3.2 DMA
     private static final int REMOTE_CHUNK_DEFAULT_BYTES = 16 * 1024 * 1024; // 16 MiB chunks for Sony 0x923D
     private static final int PARTIAL_CHUNK_DEFAULT_BYTES = 4 * 1024 * 1024; // 4 MiB chunks for MTP 0x101B
@@ -116,12 +118,19 @@ public final class PtpTransport {
     private volatile UsbEndpoint bulkIn;
     private volatile UsbEndpoint bulkOut;
     private volatile boolean syncTransport;
+    private volatile int maxSingleUrbBytes = USB_LIVE_SINGLE_URB_BYTES;
+    private UsbRequest cachedInRequest;
+    private UsbDeviceConnection cachedInConn;
+    private UsbEndpoint cachedInEp;
+    private UsbRequest cachedOutRequest;
+    private UsbDeviceConnection cachedOutConn;
+    private UsbEndpoint cachedOutEp;
     private boolean partialObjectSupported = true;
     private volatile SessionMode sessionMode = SessionMode.DISCONNECTED;
     private int transactionId = 0;
 
-    // Reusable direct buffers for pipelined UsbRequest reads (eliminates per-chunk native allocs)
-    private final ByteBuffer reusableDirectBuffer = ByteBuffer.allocateDirect(USB_BULK_CHUNK_BYTES);
+    // Reusable direct buffers for UsbRequest reads (600 KiB fits full Turbo L0 640x426 in 1 URB!)
+    private final ByteBuffer reusableDirectBuffer = ByteBuffer.allocateDirect(USB_LIVE_SINGLE_URB_BYTES);
     private final ByteBuffer[] pipelineBuffers = createPipelineBuffers();
     private final byte[] reusableTransferArray = new byte[USB_BULK_CHUNK_BYTES];
 
@@ -424,6 +433,7 @@ public final class PtpTransport {
     }
 
     public synchronized void disconnect() {
+        positionRate.reset();
         if (connection != null) {
             try {
                 transactToBytes(OP_CLOSE_SESSION, null, 1_200);
@@ -442,10 +452,21 @@ public final class PtpTransport {
     public void forceDisconnect(String reason) {
         UsbDeviceConnection conn;
         UsbInterface iface;
+        UsbRequest inReq;
+        UsbRequest outReq;
         boolean hadActive;
         synchronized (closeLock) {
             conn = connection;
             iface = cameraInterface;
+            inReq = cachedInRequest;
+            outReq = cachedOutRequest;
+            cachedInRequest = null;
+            cachedInConn = null;
+            cachedInEp = null;
+            cachedOutRequest = null;
+            cachedOutConn = null;
+            cachedOutEp = null;
+            maxSingleUrbBytes = USB_LIVE_SINGLE_URB_BYTES;
             hadActive = (conn != null || connectedDevice != null || sessionMode != SessionMode.DISCONNECTED);
             connection = null;
             cameraInterface = null;
@@ -458,6 +479,8 @@ public final class PtpTransport {
             sessionMode = SessionMode.DISCONNECTED;
             transactionId = 0;
         }
+        closeQuietRequest(inReq);
+        closeQuietRequest(outReq);
         if (conn != null) {
             if (iface != null) {
                 try {
@@ -734,6 +757,10 @@ public final class PtpTransport {
 
     /** Returns a borrowed slice. Do not write to target until the decoder has finished. */
     public synchronized SonyRemoteControl.JpegSlice fetchLiveViewFrame(LiveViewBuffer target) throws Exception {
+        return fetchLiveViewFrame(target, 6000);
+    }
+
+    public synchronized SonyRemoteControl.JpegSlice fetchLiveViewFrame(LiveViewBuffer target, int timeoutMs) throws Exception {
         ensureConnected();
         if (sessionMode != SessionMode.SONY_REMOTE_TRANSFER
                 && sessionMode != SessionMode.SONY_REMOTE_LEGACY) {
@@ -741,8 +768,77 @@ public final class PtpTransport {
         }
         target.reset();
         transactToStream(OP_GET_OBJECT, new long[]{SonyRemoteControl.LIVE_VIEW_HANDLE},
-                null, target, null, null, 6_000);
+                null, target, null, null, timeoutMs);
         return target.jpeg();
+    }
+
+    /**
+     * Probes ILCE-1 4.00 A1PLUGIN.SO pure-RAM PTP Turbo Bridge (opcode 0x92F0, mode=0).
+     * Returns null cleanly on stock unmodded cameras (0x2005 Operation Not Supported).
+     */
+    public synchronized TurboBridgeProtocol.FrameHeader probeTurboBridge() {
+        if (!supportsLiveViewRemote()) return null;
+        try {
+            byte[] raw = transactToBytes(
+                    TurboBridgeProtocol.OP_GET_HMONI,
+                    new long[]{TurboBridgeProtocol.MODE_PROBE, 0L},
+                    400);
+            TurboBridgeProtocol.FrameHeader hdr =
+                    TurboBridgeProtocol.parseHeader(raw, 0, raw != null ? raw.length : 0);
+            android.util.Log.i("MyA1-Turbo", String.format(Locale.US,
+                    "probe 0x92F0 len=%d hdr=%s", raw != null ? raw.length : -1, String.valueOf(hdr)));
+            return hdr;
+        } catch (Exception err) {
+            android.util.Log.i("MyA1-Turbo", "probe 0x92F0 failed: " + err.getMessage());
+            clearEndpointHalt(bulkIn);
+            return null;
+        }
+    }
+
+    public int getMaxSingleUrbKb() {
+        return maxSingleUrbBytes / 1024;
+    }
+
+    /**
+     * Fetches a live 60/90/120 Hz H_MONI UYVY frame (L1 320x213 or L0 640x426) via 0x92F0.
+     * Passing lastSeq > 0 paces camera delivery to the next brand-new sensor VSync.
+     */
+    public synchronized TurboBridgeProtocol.FrameSlice fetchTurboHMoniFrame(
+            LiveViewBuffer target, int mode, int lastSeq, int timeoutMs) throws Exception {
+        return fetchTurboHMoniFrame(
+                target,
+                new long[]{mode & 0xFFFFFFFFL, lastSeq & 0xFFFFFFFFL},
+                timeoutMs);
+    }
+
+    /**
+     * Fetches a live H_MONI frame with arbitrary 0x92F0 command params (supports SKIP_DUP +
+     * zero-overhead piggybacked AF in params[2..4]).
+     */
+    public synchronized TurboBridgeProtocol.FrameSlice fetchTurboHMoniFrame(
+            LiveViewBuffer target, long[] params, int timeoutMs) throws Exception {
+        ensureConnected();
+        if (!supportsLiveViewRemote()) {
+            throw new Exception("Turbo 取景需要在 Sony「遥控拍摄 (PC Remote)」模式下使用。");
+        }
+        target.reset();
+        transactToStream(
+                TurboBridgeProtocol.OP_GET_HMONI,
+                params,
+                null, target, null, null, timeoutMs);
+        return target.turboFrame();
+    }
+
+    /**
+     * Sends a 64-byte AF proposal directly into CP Page 1 (H2-H6 Wide/Zone/Spot + H8-H9 120 Hz RT)
+     * via opcode 0x92F1 and returns live hardware ACK counters.
+     */
+    public synchronized TurboBridgeProtocol.AfAck sendTurboAfProposal(byte[] payload64) throws Exception {
+        ensureConnected();
+        int[] respParams = transactWithDataParams(TurboBridgeProtocol.OP_SET_AF, null, payload64, 1_500);
+        int applied = respParams.length >= 1 ? respParams[0] : 0;
+        int diag = respParams.length >= 2 ? respParams[1] : 0;
+        return new TurboBridgeProtocol.AfAck(applied, diag);
     }
 
     /** Reads Sony extended camera properties (Aperture, Shutter, ISO, EV, Focus, Battery, Rec). */
@@ -785,14 +881,31 @@ public final class PtpTransport {
         log.info("remote", "已触发遥控快门拍摄 (S1+S2)");
     }
 
-    /** Triggers half-press AF lock pulse (S1) via 0x9207. */
+    /** S1 only. This never issues the S2 shutter command. */
+    public synchronized void setTrackingHalfPress(boolean pressed) throws Exception {
+        ensureConnected();
+        byte[] value = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, pressed ? 2L : 1L);
+        transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE,
+                new long[]{SonyRemoteControl.CTRL_SHUTTER_S1}, value, 1200);
+        log.info("remote", pressed ? "AI 跟随 · S1 持续半按" : "AI 跟随 · S1 已释放");
+    }
+
+    /** Called synchronously on the PTP owner thread between S1 press and release. */
+    public interface AfHold {
+        void hold(int millis) throws InterruptedException;
+    }
+
     public synchronized void triggerAutofocusPulse() throws Exception {
+        triggerAutofocusPulse(Thread::sleep);
+    }
+
+    public synchronized void triggerAutofocusPulse(AfHold hold) throws Exception {
         ensureConnected();
         byte[] press = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, 2L);
         byte[] release = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, 1L);
         try {
             transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{SonyRemoteControl.CTRL_SHUTTER_S1}, press, 5_000);
-            Thread.sleep(380);
+            hold.hold(380);
         } finally {
             try {
                 transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{SonyRemoteControl.CTRL_SHUTTER_S1}, release, 3_000);
@@ -823,85 +936,28 @@ public final class PtpTransport {
      * Moves AF point / triggers Touch AF at normalized (0..1, 0..1) viewfinder coordinates.
      *
      * Sony A1 PC Remote expects Touch AF via SDIO_ControlDeviceB (0x9207), NOT 0x9205!
-     * - 0xD2DC (AFAreaPosition) moves Spot / Zone / Expanded Spot AF frame.
+     * - 0xD2DC (AFAreaPosition) moves Spot / Expanded Spot AF frame.
      * - 0xD2E4 (RemoteTouch) triggers Touch Focus / Touch Tracking in Wide or Tracking modes.
      */
-    public synchronized void setTouchFocusPoint(float normX, float normY, long activeFocusArea) throws Exception {
+    public synchronized long setTouchFocusPoint(float normX, float normY, long activeFocusArea) throws Exception {
         ensureConnected();
         long packed = SonyRemoteControl.packTouchCoordinates(normX, normY);
         byte[] payload = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT32, packed);
         int x = (int) ((packed >>> 16) & 0xFFFFL);
         int y = (int) (packed & 0xFFFFL);
 
-        // On Sony A1 (ILCE-1 fw 2.00):
-        // - Spot / Expanded Spot / Tracking:Spot move directly via 0x9207/0xD2DC (AFAreaPosition).
-        // - Zone (0x0002), Tracking:Zone (0x0202), Wide (0x0001), Center (0x0003) ignore 0xD2DC;
-        //   use 0x9207/0xD2E4 (RemoteTouch) for tap-to-focus/track + D-pad 0xD2CD..0xD2D0 for zone box.
-        boolean preferRemoteTouch = (activeFocusArea == 0x0001L
-                || activeFocusArea == 0x0002L
-                || activeFocusArea == 0x0003L
-                || activeFocusArea == 0x0201L
-                || activeFocusArea == 0x0202L
-                || activeFocusArea == 0x0203L);
-
-        int primaryCtrl = preferRemoteTouch
-                ? SonyRemoteControl.CTRL_REMOTE_TOUCH
-                : SonyRemoteControl.CTRL_AF_AREA_POSITION;
-        int secondaryCtrl = preferRemoteTouch
-                ? SonyRemoteControl.CTRL_AF_AREA_POSITION
-                : SonyRemoteControl.CTRL_REMOTE_TOUCH;
-
-        boolean placed = false;
-        Exception lastErr = null;
-        try {
-            transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{primaryCtrl}, payload, 5_000);
-            placed = true;
-            log.info("remote", String.format(
-                    Locale.US, "触屏选点 AF (0x9207/0x%04X, area=0x%X) -> (%d,%d)",
-                    primaryCtrl, activeFocusArea, x, y));
-        } catch (Exception err) {
-            lastErr = err;
-            log.warn("remote", String.format(
-                    Locale.US, "0x9207/0x%04X 未接受 (%s)，尝试备选 0x%04X",
-                    primaryCtrl, err.getMessage(), secondaryCtrl));
-        }
-
-        if (!placed) {
-            try {
-                transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{secondaryCtrl}, payload, 5_000);
-                placed = true;
-                log.info("remote", String.format(
-                        Locale.US, "触屏选点 AF 备选成功 (0x9207/0x%04X) -> (%d,%d)",
-                        secondaryCtrl, x, y));
-            } catch (Exception err) {
-                lastErr = err;
-            }
-        }
-
-        // Preserve the existing spot AF hold. Always attempt release on interruption.
-        if (placed && primaryCtrl == SonyRemoteControl.CTRL_AF_AREA_POSITION) {
-            byte[] press = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, 2L);
-            byte[] release = SonyRemoteControl.encodeTypedValue(SonyRemoteControl.DTC_UINT16, 1L);
-            try {
-                transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{SonyRemoteControl.CTRL_SHUTTER_S1}, press, 4_000);
-                Thread.sleep(220);
-            } catch (InterruptedException interrupted) {
-                throw interrupted;
-            } catch (Exception ignored) {
-                // Touch positioning already succeeded. The half-press is best effort.
-            } finally {
-                try {
-                    transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{SonyRemoteControl.CTRL_SHUTTER_S1}, release, 3_000);
-                } catch (Exception err) {
-                    log.warn("remote", "触屏选点后释放半按失败：" + err.getMessage());
-                }
-            }
-        }
-
-        if (!placed) {
-            throw new Exception("触屏对焦失败：" + (lastErr != null ? lastErr.getMessage() : "机身拒绝"));
-        }
+        int control = SonyRemoteControl.touchControl(activeFocusArea);
+        long start = System.nanoTime();
+        transactWithData(SonyRemoteControl.OP_CONTROL_DEVICE, new long[]{control}, payload, 5_000);
+        long ack = System.nanoTime();
+        String rate = control == SonyRemoteControl.CTRL_AF_AREA_POSITION
+                ? " · 近 1 秒移点确认 " + positionRate.acknowledge(ack) + " 次" : "";
+        log.info("remote", String.format(Locale.US, "Touch AF 0x%04X area=0x%X (%d,%d) · PTP %.2f ms%s",
+                control, activeFocusArea, x, y, (ack-start)/1e6, rate));
+        return ack;
     }
+
+    private final FocusRate positionRate = new FocusRate();
 
     /** Cancels active RemoteTouch focus/tracking / re-centers AF via 0x9207 (0xD2E5). */
     public synchronized void cancelRemoteTouch() throws Exception {
@@ -1318,8 +1374,19 @@ public final class PtpTransport {
     private void closeConnectionOnly() {
         UsbDeviceConnection conn;
         UsbInterface iface;
+        UsbRequest inReq;
+        UsbRequest outReq;
         synchronized (closeLock) {
             syncTransport = false;
+            maxSingleUrbBytes = USB_LIVE_SINGLE_URB_BYTES;
+            inReq = cachedInRequest;
+            outReq = cachedOutRequest;
+            cachedInRequest = null;
+            cachedInConn = null;
+            cachedInEp = null;
+            cachedOutRequest = null;
+            cachedOutConn = null;
+            cachedOutEp = null;
             conn = connection;
             iface = cameraInterface;
             connection = null;
@@ -1327,6 +1394,8 @@ public final class PtpTransport {
             bulkIn = null;
             bulkOut = null;
         }
+        closeQuietRequest(inReq);
+        closeQuietRequest(outReq);
         if (conn != null) {
             if (iface != null) {
                 try {
@@ -1351,6 +1420,13 @@ public final class PtpTransport {
         ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
         transactToStream(operation, params, outgoingData, baos, null, null, timeout);
         return baos.toByteArray();
+    }
+
+    private int[] lastResponseParams = new int[0];
+
+    private int[] transactWithDataParams(int operation, long[] params, byte[] outgoingData, int timeout) throws Exception {
+        transactToStream(operation, params, outgoingData, null, null, null, timeout);
+        return lastResponseParams;
     }
 
     private long transactToStream(
@@ -1395,6 +1471,7 @@ public final class PtpTransport {
                 && !(operation == OP_OPEN_SESSION && response.code == RESPONSE_SESSION_ALREADY_OPEN)) {
             throw new PtpResponseException(getCameraName(), operation, response.code);
         }
+        lastResponseParams = response.params;
         return dataBytesWritten;
     }
 
@@ -1445,8 +1522,12 @@ public final class PtpTransport {
         boolean recovered = false;
         int zlpRetries = 0;
 
+        int firstCap = live != null
+                ? Math.min(buffer.length, syncTransport ? USB_BULK_CHUNK_BYTES : maxSingleUrbBytes)
+                : USB_BULK_CHUNK_BYTES;
+
         while (received < 12) {
-            int requested = USB_BULK_CHUNK_BYTES - received;
+            int requested = firstCap - received;
             int count = readChunkWithRecovery(buffer, received, requested, timeout, recovered, zlpRetries < 2);
             if (count == 0) {
                 // USB Zero-Length Packet (ZLP) after an exact maxPacketSize-aligned container
@@ -1472,6 +1553,9 @@ public final class PtpTransport {
 
         long payloadTotal = total - 12L;
         long payloadWritten = 0L;
+        byte[] respParamBytes = (type == TYPE_RESPONSE && outputStream == null && payloadTotal >= 4 && payloadTotal <= 20)
+                ? new byte[(int) payloadTotal]
+                : null;
         int initialPayload = (int) Math.min(received - 12, payloadTotal);
         if (live != null) {
             live.acceptFirstChunk(initialPayload);
@@ -1479,7 +1563,9 @@ public final class PtpTransport {
             buffer = reusableTransferArray;
         }
         if (initialPayload > 0) {
-            if (live == null && outputStream != null) {
+            if (respParamBytes != null) {
+                System.arraycopy(buffer, 12, respParamBytes, 0, initialPayload);
+            } else if (live == null && outputStream != null) {
                 outputStream.write(buffer, 12, initialPayload);
             }
             payloadWritten += initialPayload;
@@ -1501,7 +1587,7 @@ public final class PtpTransport {
                     progress,
                     cancelled,
                     timeout);
-            return new ContainerHeader(type, code, returnedTx, payloadWritten);
+            return new ContainerHeader(type, code, returnedTx, payloadWritten, NO_PARAMS);
         }
 
         while (remaining > 0) {
@@ -1515,7 +1601,9 @@ public final class PtpTransport {
                 continue;
             }
             int valid = (int) Math.min(count, remaining);
-            if (outputStream != null && valid > 0) {
+            if (respParamBytes != null && valid > 0) {
+                System.arraycopy(buffer, 0, respParamBytes, (int) payloadWritten, valid);
+            } else if (outputStream != null && valid > 0) {
                 outputStream.write(buffer, 0, valid);
             }
             payloadWritten += valid;
@@ -1526,7 +1614,14 @@ public final class PtpTransport {
             }
         }
 
-        return new ContainerHeader(type, code, returnedTx, payloadWritten);
+        int[] parsedParams = NO_PARAMS;
+        if (respParamBytes != null && payloadWritten >= 4) {
+            int n = (int) (payloadWritten / 4);
+            parsedParams = new int[n];
+            ByteBuffer pb = ByteBuffer.wrap(respParamBytes).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < n; i++) parsedParams[i] = pb.getInt();
+        }
+        return new ContainerHeader(type, code, returnedTx, payloadWritten, parsedParams);
     }
 
     /**
@@ -1743,6 +1838,63 @@ public final class PtpTransport {
                 || msg.contains("无法提交异步 USB 请求");
     }
 
+    private static void closeQuietRequest(UsbRequest req) {
+        if (req == null) return;
+        try {
+            req.close();
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private UsbRequest acquireCachedRequest(
+            UsbDeviceConnection active, UsbEndpoint endpoint, boolean input) throws Exception {
+        synchronized (closeLock) {
+            if (active != connection) throw new Exception("USB 传输尚未打开。");
+            UsbRequest cur = input ? cachedInRequest : cachedOutRequest;
+            UsbDeviceConnection curConn = input ? cachedInConn : cachedOutConn;
+            UsbEndpoint curEp = input ? cachedInEp : cachedOutEp;
+            if (cur != null && curConn == active && curEp == endpoint) {
+                return cur;
+            }
+            if (cur != null) {
+                closeQuietRequest(cur);
+            }
+            UsbRequest fresh = new UsbRequest();
+            if (!fresh.initialize(active, endpoint)) {
+                closeQuietRequest(fresh);
+                throw new Exception("无法初始化异步 USB 请求。");
+            }
+            if (input) {
+                cachedInRequest = fresh;
+                cachedInConn = active;
+                cachedInEp = endpoint;
+            } else {
+                cachedOutRequest = fresh;
+                cachedOutConn = active;
+                cachedOutEp = endpoint;
+            }
+            return fresh;
+        }
+    }
+
+    private void discardCachedRequest(UsbRequest target, boolean input) {
+        UsbRequest toClose = null;
+        synchronized (closeLock) {
+            if (input && cachedInRequest == target) {
+                toClose = cachedInRequest;
+                cachedInRequest = null;
+                cachedInConn = null;
+                cachedInEp = null;
+            } else if (!input && cachedOutRequest == target) {
+                toClose = cachedOutRequest;
+                cachedOutRequest = null;
+                cachedOutConn = null;
+                cachedOutEp = null;
+            }
+        }
+        closeQuietRequest(toClose != null ? toClose : target);
+    }
+
     private int transferViaUsbRequest(
             UsbDeviceConnection active,
             UsbEndpoint endpoint,
@@ -1751,22 +1903,34 @@ public final class PtpTransport {
             int length,
             int timeout,
             boolean input) throws Exception {
+        int want = length;
+        if (want > reusableDirectBuffer.capacity()) {
+            want = reusableDirectBuffer.capacity();
+        }
         ByteBuffer buffer = reusableDirectBuffer;
         buffer.clear();
-        buffer.limit(length);
+        buffer.limit(want);
         if (!input) {
-            buffer.put(bytes, offset, length);
+            buffer.put(bytes, offset, want);
             buffer.flip();
         }
-        UsbRequest request = new UsbRequest();
+        UsbRequest request = acquireCachedRequest(active, endpoint, input);
         boolean queued = false;
         boolean completed = false;
         try {
-            if (!request.initialize(active, endpoint)) {
-                throw new Exception("无法初始化异步 USB 请求。");
-            }
             if (!request.queue(buffer)) {
-                throw new UsbQueueException();
+                // If kernel rejected a >256 KiB single-URB read, permanently clamp to 256 KiB and retry once.
+                if (input && want > USB_BULK_CHUNK_BYTES) {
+                    maxSingleUrbBytes = USB_BULK_CHUNK_BYTES;
+                    want = USB_BULK_CHUNK_BYTES;
+                    buffer.clear();
+                    buffer.limit(want);
+                    if (!request.queue(buffer)) {
+                        throw new UsbQueueException();
+                    }
+                } else {
+                    throw new UsbQueueException();
+                }
             }
             queued = true;
             UsbRequest finished;
@@ -1785,7 +1949,7 @@ public final class PtpTransport {
                 buffer.get(bytes, offset, transferred);
             }
             return transferred;
-        } finally {
+        } catch (Exception err) {
             if (queued && !completed) {
                 try {
                     request.cancel();
@@ -1793,7 +1957,8 @@ public final class PtpTransport {
                 } catch (RuntimeException | TimeoutException ignored) {
                 }
             }
-            request.close();
+            discardCachedRequest(request, input);
+            throw err;
         }
     }
 
@@ -1858,17 +2023,21 @@ public final class PtpTransport {
         else if (connection == null) throw new Exception("无法打开 USB 相机连接。");
     }
 
+    private static final int[] NO_PARAMS = new int[0];
+
     private static final class ContainerHeader {
         final int type;
         final int code;
         final int transaction;
         final long payloadBytesWritten;
+        final int[] params;
 
-        ContainerHeader(int type, int code, int transaction, long payloadBytesWritten) {
+        ContainerHeader(int type, int code, int transaction, long payloadBytesWritten, int[] params) {
             this.type = type;
             this.code = code;
             this.transaction = transaction;
             this.payloadBytesWritten = payloadBytesWritten;
+            this.params = params != null ? params : NO_PARAMS;
         }
     }
 

@@ -28,6 +28,8 @@ import com.google.android.material.chip.Chip;
 import com.mya1.transfer.MyA1Application;
 import com.mya1.transfer.databinding.ActivityRemoteLiveViewBinding;
 import com.mya1.transfer.ptp.SonyRemoteControl;
+import com.mya1.transfer.ptp.TurboBridgeProtocol;
+import com.mya1.transfer.ptp.TurboYuv;
 
 import java.util.Locale;
 
@@ -42,6 +44,16 @@ import java.util.Locale;
  * - Live HUD for Shutter, Aperture, ISO, EV, Focus Mode, Focus Area (0xD22C), Battery, REC.
  */
 public final class RemoteLiveViewActivity extends AppCompatActivity {
+    private volatile OpticalClock optical;
+
+    private void stopOpticalClock() {
+        OpticalClock clock = optical;
+        optical = null;
+        if (clock != null) {
+            ((android.view.ViewGroup) clock.getParent()).removeView(clock);
+            clock.close();
+        }
+    }
     public static final String EXTRA_CAPTURED_ANY = "captured_any";
 
     private ActivityRemoteLiveViewBinding binding;
@@ -50,6 +62,8 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
     private volatile LiveSession session;
     private volatile boolean hudDirty;
     private volatile SonyRemoteControl.CameraHud latestHud;
+    private volatile long cachedFocusArea;
+    private volatile RectF cachedImageRect;
 
     private int activePickerPropCode = 0;
     private AiPreview aiPreview;
@@ -70,7 +84,53 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         binding = ActivityRemoteLiveViewBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
-        aiPreview = new AiPreview(binding);
+        if (com.mya1.transfer.BuildConfig.DEBUG) {
+            binding.txtLiveRes.setOnLongClickListener(v -> {
+                if (optical == null) {
+                    OpticalClock clock = new OpticalClock(this);
+                    clock.setOnLongClickListener(overlay -> {
+                        stopOpticalClock();
+                        return true;
+                    });
+                    optical = clock;
+                }
+                return true;
+            });
+        }
+        binding.txtLiveRes.setOnClickListener(v -> {
+            LiveSession live = session;
+            if (live != null && live.turboActive) {
+                live.toggleTurboResolution();
+            }
+        });
+        aiPreview = new AiPreview(binding, new AiPreview.Callbacks() {
+            @Override public void onFollow(float x, float y, float boxW, float boxH, long receivedNs) {
+                followTarget(x, y, boxW, boxH, receivedNs);
+            }
+            @Override public long returnNs() {
+                LiveSession live = session;
+                return live == null ? 4_000_000L : live.latency.returnNs;
+            }
+            @Override public boolean isTurbo() {
+                LiveSession live = session;
+                return live != null && live.turboActive;
+            }
+            @Override public void onSearching() {
+                wakeTrackingSync();
+                runOnUiThread(binding.focusReticle::clearFocusPoint);
+            }
+            @Override public void onUnlocked() {
+                wakeTrackingSync();
+                runOnUiThread(() -> {
+                    binding.focusReticle.clearFocusPoint();
+                    binding.btnZoneCancel.setVisibility(View.GONE);
+                });
+            }
+            @Override public void onFrameAnalyzed(long receivedNs) {
+                LiveSession live = session;
+                if (live != null) live.commands.signalAiDone(receivedNs);
+            }
+        });
         app = (MyA1Application) getApplication();
 
         hideSystemBars();
@@ -113,27 +173,37 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
 
         // Tap-to-Focus directly on the viewfinder image!
         binding.imgLiveView.setOnTouchListener((v, event) -> {
-            if (event.getAction() == MotionEvent.ACTION_UP) {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                 handleViewfinderTap(event.getX(), event.getY());
             }
             return true;
         });
 
-        binding.btnRemoteAf.setOnClickListener(v -> enqueue(() -> {
-            try {
-                app.getPtpTransport().triggerAutofocusPulse();
-            } catch (Exception err) {
-                runOnUiThread(() -> Toast.makeText(this, "对焦失败：" + err.getMessage(), Toast.LENGTH_SHORT).show());
-            }
-        }));
+        binding.btnRemoteAf.setOnClickListener(v -> {
+            LiveSession live = session;
+            if (live == null) return;
+            live.commands.add(() -> {
+                try {
+                    if (live.tracking.held()) return;
+                    app.getPtpTransport().triggerAutofocusPulse(live::holdWithPreview);
+                } catch (Exception err) {
+                    runOnUiThread(() -> Toast.makeText(this, "对焦失败：" + err.getMessage(), Toast.LENGTH_SHORT).show());
+                }
+            });
+        });
 
         binding.btnRemoteShutter.setOnClickListener(v -> {
+            LiveSession capturedSession = session;
+            if (capturedSession==null) return;
             binding.shutterFlashOverlay.setAlpha(0.75f);
             binding.shutterFlashOverlay.animate().alpha(0f).setDuration(200).start();
             enqueue(() -> {
                 try {
+                    capturedSession.placed = 0;
+                    capturedSession.tracking.sync(0);
                     app.getPtpTransport().triggerShutterCapture();
                     capturedAny = true;
+                    runOnUiThread(() -> { if (session == capturedSession) aiPreview.requestFollowRefresh(); });
                 } catch (Exception err) {
                     runOnUiThread(() -> Toast.makeText(this, "拍摄失败：" + err.getMessage(), Toast.LENGTH_SHORT).show());
                 }
@@ -150,12 +220,20 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         }));
 
         // 1-tap RemoteTouch Cancel / AF Re-Center (0xD2E5)
-        binding.btnZoneCancel.setOnClickListener(v -> sendFocus(true,0,0,0,0,0));
+        binding.btnZoneCancel.setOnClickListener(v -> {
+            aiPreview.unlock();
+            sendFocus(true,0,0,0,0,0);
+        });
     }
 
     private void enqueue(Runnable command) {
         LiveSession live = session;
         if (live != null) live.commands.add(command);
+    }
+
+    private void wakeTrackingSync() {
+        LiveSession live = session;
+        if (live != null) live.commands.wake();
     }
 
     @Override
@@ -167,6 +245,7 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
 
     @Override
     protected void onPause() {
+        stopOpticalClock();
         aiPreview.stop();
         stopLiveViewLoop();
         super.onPause();
@@ -222,7 +301,7 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             return;
         }
         RectF imgRect = computeDisplayedImageRect(binding.imgLiveView);
-        if (imgRect == null || imgRect.width() <= 0 || imgRect.height() <= 0) return;
+        if (imgRect == null || !imgRect.contains(touchX, touchY)) return;
 
         float clampedX = Math.max(imgRect.left, Math.min(imgRect.right, touchX));
         float clampedY = Math.max(imgRect.top, Math.min(imgRect.bottom, touchY));
@@ -230,34 +309,133 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         float normY = (clampedY - imgRect.top) / imgRect.height();
 
         binding.txtTouchHint.setVisibility(View.GONE);
-        binding.focusReticle.showFocusPoint(clampedX, clampedY, false);
 
         SonyRemoteControl.CameraHud hud = latestHud;
         SonyRemoteControl.ExtProp areaProp = hud != null ? hud.getFocusAreaProp() : null;
         long activeArea = areaProp != null ? areaProp.currentValue : 0L;
 
+        aiPreview.unlock();
+        binding.focusReticle.showFocusPoint(clampedX, clampedY, false);
+        LiveSession live = session;
+        if (allowAiTrack(live, activeArea) && live!=null && aiPreview.select(normX,normY,live.displayed)) return;
         sendFocus(false,normX,normY,activeArea,clampedX,clampedY);
     }
 
+    private static boolean pureSpotArea(long area) {
+        return area >= 0x101 && area <= 0x104;
+    }
+
+    private static boolean trackingNonSpotArea(long area) {
+        return area == 0x201 || area == 0x202 || area == 0x203;
+    }
+
+    private static boolean trackingSpotArea(long area) {
+        return area >= 0x204 && area <= 0x207;
+    }
+
+    private static boolean spotArea(long area) {
+        return pureSpotArea(area) || trackingSpotArea(area);
+    }
+
+    private static boolean allowAiTrack(LiveSession live, long area) {
+        return spotArea(area) || (live != null && live.turboActive);
+    }
+
+    private void followTarget(float x, float y, float boxW, float boxH, long receivedNs) {
+        long area = cachedFocusArea;
+        LiveSession live = session;
+        if (!allowAiTrack(live, area) || optical != null) {
+            runOnUiThread(aiPreview::unlock);
+            return;
+        }
+        RectF r = cachedImageRect;
+        float vx = r != null ? r.left + x * r.width() : -1f;
+        float vy = r != null ? r.top + y * r.height() : -1f;
+        // Steady-state CP 120 Hz AF (Tracking:Wide / Wide / Zone): piggyback directly onto the
+        // next 0x92F0 H_MONI command packet (ZERO extra USB transaction, ZERO FPS drop!).
+        long lock = aiPreview.lockToken();
+        if (live.canPiggybackCpAf(area, lock)) {
+            live.submitPiggybackAf(x, y, boxW, boxH, vx, vy, lock, receivedNs);
+            return;
+        }
+        sendFocus(false, x, y, boxW, boxH, area, vx, vy, receivedNs);
+    }
+
     private void sendFocus(boolean cancel, float x, float y, long area, float viewX, float viewY) {
+        sendFocus(cancel, x, y, 0.12f, 0.14f, area, viewX, viewY, 0L);
+    }
+
+    private void sendFocus(boolean cancel, float x, float y, float boxW, float boxH,
+                           long area, float viewX, float viewY, long receivedNs) {
         LiveSession live = session;
         if (live == null) return;
         long queued = System.nanoTime();
+        long lock = aiPreview.lockToken();
         live.commands.focus(cancel,version -> {
+            if (lock!=0 && lock!=aiPreview.lockToken()) return;
+            if (lock!=0 && live.placed==lock && System.nanoTime()-queued>120_000_000L) return;
             long start = System.nanoTime();
             try {
-                if (cancel) app.getPtpTransport().cancelRemoteTouch();
-                else app.getPtpTransport().setTouchFocusPoint(x,y,area);
+                boolean firstLock = (lock != 0 && live.placed != lock);
+                if (live.placed!=lock) {
+                    live.placed=0;
+                    live.tracking.sync(0);
+                }
+                if (cancel) {
+                    live.clearPiggybackAf();
+                    live.turboCpProposalLive = false;
+                    if (live.turboActive) {
+                        try {
+                            app.getPtpTransport().sendTurboAfProposal(TurboBridgeProtocol.encodeClearProposal());
+                        } catch (Exception ignored) { }
+                    }
+                    app.getPtpTransport().cancelRemoteTouch();
+                } else {
+                    long dispatch = System.nanoTime();
+                    long ack;
+                    if (live.turboActive) {
+                        ack = live.dispatchTurboAf(x, y, boxW, boxH, area, lock, firstLock, receivedNs);
+                    } else {
+                        ack = app.getPtpTransport().setTouchFocusPoint(x,y,area);
+                    }
+                    if (receivedNs != 0) {
+                        String report = live.latency.record(receivedNs, queued, dispatch, ack);
+                        if (report != null) {
+                            app.getDiagnosticLog().info("liveview", report);
+                            if (live.turboActive) android.util.Log.i("MyA1-Turbo", report);
+                        }
+                    }
+                }
+                if (lock!=0 && session==live && lock==aiPreview.lockToken()) {
+                    live.placed=lock;
+                    live.syncTracking();
+                }
                 runOnUiThread(() -> {
-                    if (session != live || !live.commands.current(version)) return;
-                    if (cancel) binding.focusReticle.clearFocusPoint();
-                    else binding.focusReticle.showFocusPoint(viewX,viewY,true);
+                    if (session != live || !live.commands.current(version) || lock!=aiPreview.lockToken()) return;
+                    if (cancel) {
+                        binding.focusReticle.clearFocusPoint();
+                    } else {
+                        float rx = viewX, ry = viewY;
+                        if (rx < 0f || ry < 0f) {
+                            RectF rect = computeDisplayedImageRect(binding.imgLiveView);
+                            cachedImageRect = rect;
+                            if (rect != null) {
+                                rx = rect.left + x * rect.width();
+                                ry = rect.top + y * rect.height();
+                            }
+                        }
+                        if (rx >= 0f && ry >= 0f) binding.focusReticle.showFocusPoint(rx, ry, true);
+                    }
                     binding.btnZoneCancel.setVisibility(cancel ? View.GONE : View.VISIBLE);
                 });
             } catch (Exception err) {
+                live.placed=0;
+                live.syncTracking();
                 runOnUiThread(() -> {
-                    if (session != live || !live.commands.current(version)) return;
+                    if (session != live || lock!=aiPreview.lockToken()
+                            || (lock==0 && !live.commands.current(version))) return;
                     if (!cancel) binding.focusReticle.clearFocusPoint();
+                    aiPreview.unlock();
                     Toast.makeText(this,(cancel ? "回中失败：" : "")+err.getMessage(),Toast.LENGTH_SHORT).show();
                 });
             } finally {
@@ -301,11 +479,48 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
     // A resumed activity gets new buffers and workers. An in-flight USB read from
     // a previous session can complete, but cannot publish to the new session.
     private final class LiveSession {
+        final TrackingAf tracking = new TrackingAf(app.getPtpTransport()::setTrackingHalfPress);
+        long placed, retryReleaseAt;
+
+        void syncTracking() {
+            long token = session==this ? aiPreview.lockToken() : 0;
+            if (token!=placed) {
+                placed=0;
+                clearPiggybackAf();
+            }
+            if (System.nanoTime()<retryReleaseAt) return;
+            boolean before = tracking.held();
+            try {
+                tracking.sync(placed);
+                boolean after = tracking.held();
+                if (before && !after && turboActive && turboCpProposalLive) {
+                    turboCpProposalLive = false;
+                    try {
+                        app.getPtpTransport().sendTurboAfProposal(TurboBridgeProtocol.encodeClearProposal());
+                    } catch (Exception ignored) { }
+                }
+                if (before!=after && token!=0)
+                    runOnUiThread(() -> { if (session==this) aiPreview.afState(token,after); });
+            } catch (Exception error) {
+                placed=0;
+                retryReleaseAt=System.nanoTime()+200_000_000L;
+                app.getDiagnosticLog().warn("remote","AI 跟随半按失败："+error.getMessage());
+                runOnUiThread(() -> {
+                    if (session!=this || token!=aiPreview.lockToken()) return;
+                    aiPreview.unlock();
+                    Toast.makeText(RemoteLiveViewActivity.this,"持续 AF 失败："+error.getMessage(),Toast.LENGTH_SHORT).show();
+                });
+            }
+        }
+
         final LiveCommands commands = new LiveCommands();
         final LiveFrames frames = new LiveFrames();
         final Thread usb = new Thread(this::readLoop, "MyA1-PTP");
         final Thread decoder = new Thread(this::decodeLoop, "MyA1-JPEG");
-        final AtomicReference<Bitmap> latest = new AtomicReference<>();
+        final LiveImage.Pool pool = new LiveImage.Pool();
+        LiveImage displayed;
+        int reused;
+        final AtomicReference<LiveImage> latest = new AtomicReference<>();
         long fpsStart = SystemClock.elapsedRealtime();
         int shown;
         int decodedWidth, decodedHeight;
@@ -324,14 +539,380 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             frames.close();
             usb.interrupt();
             decoder.interrupt();
-            latest.set(null);
+            LiveImage dropped = latest.getAndSet(null);
+            if (dropped!=null) dropped.release();
+        }
+
+        final LiveViewRetry retry = new LiveViewRetry();
+
+        final AfLatency latency = new AfLatency();
+        long lastReceivedNs;
+
+        // Turbo PTP Bridge (0x92F0 H_MONI + 0x92F1 CP Page 1 AF) state
+        volatile boolean turboActive;
+        volatile int turboMode = TurboBridgeProtocol.MODE_L0;
+        int lastMoniSeq;
+        int turboEmptyStreak;
+        private final long[] turboTimes = new long[8];
+        private final TurboBridgeProtocol.FrameHeader[] turboHeaders = new TurboBridgeProtocol.FrameHeader[8];
+        private int turboHistPos;
+        private volatile TurboBridgeProtocol.FrameHeader latestTurboHeader;
+        private float lastTurboAfX, lastTurboAfY;
+        private float lastTurboBoxW = 0.12f, lastTurboBoxH = 0.14f;
+        private float turboVelX, turboVelY;
+        private long lastTurboAfNs, lastTurboAfLock;
+        private boolean turboCpProposalLive;
+        // Latest-wins lock-free piggyback AF slot for zero-overhead 0x92F0 params[2..4] delivery
+        private final Object pbLockObj = new Object();
+        private boolean pbPending;
+        private float pbX, pbY, pbBoxW, pbBoxH, pbViewX, pbViewY;
+        private long pbLock, pbReceivedNs, pbQueuedNs;
+
+        boolean canPiggybackCpAf(long area, long lock) {
+            if (!turboActive || lock == 0L || placed != lock || !turboCpProposalLive) return false;
+            TurboBridgeProtocol.FrameHeader hdr = latestTurboHeader;
+            boolean rtActiveNow = hdr != null && hdr.isRtActive();
+            if (pureSpotArea(area) || (trackingSpotArea(area) && !rtActiveNow)) return false;
+            return true;
+        }
+
+        void submitPiggybackAf(float x, float y, float boxW, float boxH,
+                               float viewX, float viewY, long lock, long receivedNs) {
+            synchronized (pbLockObj) {
+                pbPending = true;
+                pbX = x;
+                pbY = y;
+                pbBoxW = boxW > 0f ? boxW : 0.12f;
+                pbBoxH = boxH > 0f ? boxH : 0.14f;
+                pbViewX = viewX;
+                pbViewY = viewY;
+                pbLock = lock;
+                pbReceivedNs = receivedNs;
+                pbQueuedNs = System.nanoTime();
+            }
+            commands.wake();
+        }
+
+        void clearPiggybackAf() {
+            synchronized (pbLockObj) {
+                pbPending = false;
+                pbLock = 0L;
+            }
+        }
+
+        void toggleTurboResolution() {
+            int next = (turboMode == TurboBridgeProtocol.MODE_L0)
+                    ? TurboBridgeProtocol.MODE_L1
+                    : TurboBridgeProtocol.MODE_L0;
+            turboMode = next;
+            String msg = next == TurboBridgeProtocol.MODE_L1
+                    ? "Turbo 切换 L1 320×213 (极速 90-120Hz)"
+                    : "Turbo 切换 L0 640×426 (高清 60-100Hz)";
+            Toast.makeText(RemoteLiveViewActivity.this, msg, Toast.LENGTH_SHORT).show();
+        }
+
+        private synchronized void rememberTurboHeader(long receivedNs, TurboBridgeProtocol.FrameHeader hdr) {
+            latestTurboHeader = hdr;
+            int idx = turboHistPos++ & 7;
+            turboTimes[idx] = receivedNs;
+            turboHeaders[idx] = hdr;
+        }
+
+        private synchronized TurboBridgeProtocol.FrameHeader lookupTurboHeader(long receivedNs) {
+            if (receivedNs != 0L) {
+                for (int i = 0; i < 8; i++) {
+                    if (turboTimes[i] == receivedNs && turboHeaders[i] != null) return turboHeaders[i];
+                }
+            }
+            return latestTurboHeader;
+        }
+
+        void probeTurbo() {
+            TurboBridgeProtocol.FrameHeader hdr = null;
+            for (int attempt = 0; attempt < 8 && session == this; attempt++) {
+                hdr = app.getPtpTransport().probeTurboBridge();
+                if (hdr == null) break; // Stock unmodded camera (0x2005)
+                if (hdr.isCpReady()) break;
+                try { Thread.sleep(150); } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            android.util.Log.i("MyA1-Turbo", "probeTurbo final: " + hdr);
+            if (hdr != null && hdr.isCpReady()) {
+                turboActive = true;
+                turboMode = TurboBridgeProtocol.MODE_L0;
+                lastMoniSeq = 0;
+                latestTurboHeader = hdr;
+                app.getDiagnosticLog().info("liveview", String.format(Locale.US,
+                        "Turbo PTP 桥接已启用 (0x92F0/0x92F1) · L0 %dx%d H_MONI + CP 120Hz AF (flags=0x%X)",
+                        hdr.width(), hdr.height(), hdr.statusFlags()));
+            }
+        }
+
+        long dispatchTurboAf(float x, float y, float boxW, float boxH, long area,
+                             long lock, boolean firstLock, long receivedNs) throws Exception {
+            TurboBridgeProtocol.FrameHeader hdr = lookupTurboHeader(receivedNs);
+
+            // In pure Spot modes (点 S/M/L / 扩展点 0x0101..0x0104) or Tracking:Spot before RT locks:
+            // move Sony A1's visible Spot AF frame directly via 0xD2DC so initial lock anchors at (x, y)!
+            boolean rtActiveNow = hdr != null && hdr.isRtActive();
+            if (pureSpotArea(area) || (trackingSpotArea(area) && !rtActiveNow)) {
+                if (turboCpProposalLive) {
+                    turboCpProposalLive = false;
+                    try {
+                        app.getPtpTransport().sendTurboAfProposal(TurboBridgeProtocol.encodeClearProposal());
+                    } catch (Exception ignored) { }
+                }
+                return app.getPtpTransport().setTouchFocusPoint(x, y, area);
+            }
+
+            // On initial lock / re-acquire in Tracking:Wide / Tracking:Zone / Tracking:Center (0x0201..0x0203):
+            // fire Sony 0xD2E4 (RemoteTouch) ONCE at the exact tapped coordinate so Sony's native 120 Hz
+            // STAPLE tracker locks immediately onto THAT object (not frame center), then H8/H9 + H10 guard it!
+            if (firstLock && trackingNonSpotArea(area)) {
+                try {
+                    app.getPtpTransport().setTouchFocusPoint(x, y, area);
+                } catch (Exception ignored) { }
+            }
+
+            // In Tracking:* / Wide / Zone / Center:
+            // inject directly into CP Page 1 (H8-H9 + H10 STAPLE re-anchor/rescue, or H2-H6 Wide).
+            int l0w = hdr != null && hdr.width() >= 320
+                    ? (hdr.mode() == TurboBridgeProtocol.MODE_L1 ? hdr.width() * 2 : hdr.width()) : 640;
+            int l0h = hdr != null && hdr.height() >= 240
+                    ? (hdr.mode() == TurboBridgeProtocol.MODE_L1 ? hdr.height() * 2 : hdr.height()) : 426;
+            int l1w = l0w / 2;
+            int l1h = l0h / 2;
+
+            long nowNs = System.nanoTime();
+            float vx = 0f, vy = 0f;
+            if (lock != 0L && lock == lastTurboAfLock && lastTurboAfNs != 0L) {
+                long dtNs = nowNs - lastTurboAfNs;
+                if (dtNs >= 5_000_000L && dtNs <= 120_000_000L) {
+                    float dtSec = dtNs * 1e-9f;
+                    vx = (x - lastTurboAfX) / dtSec;
+                    vy = (y - lastTurboAfY) / dtSec;
+                }
+            }
+            float nbw = boxW > 0f ? boxW : 0.12f;
+            float nbh = boxH > 0f ? boxH : 0.14f;
+            lastTurboAfX = x;
+            lastTurboAfY = y;
+            lastTurboBoxW = nbw;
+            lastTurboBoxH = nbh;
+            lastTurboAfNs = nowNs;
+            lastTurboAfLock = lock;
+
+            int moniSeq = hdr != null ? hdr.moniSeq() : 0;
+            long capTick = hdr != null ? hdr.captureTick() : 0L;
+            int rtGen = hdr != null ? hdr.rtGen() : 0;
+            int rtStockId = hdr != null ? hdr.rtStockId() : 0;
+            int trackId = lock != 0L ? (int) ((lock & 0x7FFFFFFFL) | 1L) : 1;
+
+            byte[] payload = TurboBridgeProtocol.encodeAfProposal(
+                    true, true, true,
+                    moniSeq, capTick,
+                    x, y, nbw, nbh,
+                    880, TurboBridgeProtocol.TGT_BODY, TurboBridgeProtocol.CLS_HUMAN,
+                    vx, vy,
+                    l0w, l0h, l1w, l1h,
+                    rtGen, rtStockId, trackId);
+
+            long t0 = System.nanoTime();
+            TurboBridgeProtocol.AfAck ack = app.getPtpTransport().sendTurboAfProposal(payload);
+            long ackNs = System.nanoTime();
+            turboCpProposalLive = true;
+
+            int inj = ack.cpInjectedCount();
+            if ((inj & 31) == 1 || ack.appliedMode() == 2) {
+                app.getDiagnosticLog().info("remote", String.format(Locale.US,
+                        "Turbo CP AF 0x92F1 mode=%d inj=%d rt=%d · PTP %.2f ms",
+                        ack.appliedMode(), inj, ack.rtActive() ? 1 : 0, (ackNs - t0) / 1e6));
+            }
+            return ackNs;
+        }
+
+        int readFrame(int timeoutMs) throws InterruptedException {
+            LiveViewBuffer target = frames.acquire();
+            try {
+                long start = System.nanoTime();
+                if (turboActive) {
+                    // Consume any pending CP 120 Hz AF update (or keep-alive) and piggyback it straight
+                    // into 0x92F0 params[2..4] so AF delivery costs 0.0 ms extra USB transactions!
+                    boolean hasPb = false;
+                    float pbXNow = 0f, pbYNow = 0f, pbBwNow = 0.12f, pbBhNow = 0.14f, pbVxNow = -1f, pbVyNow = -1f;
+                    long pbLockNow = 0L, pbRecNow = 0L, pbQNow = 0L;
+                    synchronized (pbLockObj) {
+                        if (pbPending) {
+                            pbPending = false;
+                            hasPb = true;
+                            pbXNow = pbX;
+                            pbYNow = pbY;
+                            pbBwNow = pbBoxW;
+                            pbBhNow = pbBoxH;
+                            pbVxNow = pbViewX;
+                            pbVyNow = pbViewY;
+                            pbLockNow = pbLock;
+                            pbRecNow = pbReceivedNs;
+                            pbQNow = pbQueuedNs;
+                        }
+                    }
+                    long curLock = session == this ? aiPreview.lockToken() : 0L;
+                    if (hasPb && (pbLockNow == 0L || pbLockNow != curLock)) {
+                        hasPb = false;
+                    }
+                    boolean sendKeepAlive = !hasPb && turboCpProposalLive && curLock != 0L
+                            && curLock == lastTurboAfLock && lastTurboAfNs != 0L
+                            && (start - lastTurboAfNs) >= 16_000_000L;
+
+                    int modeWithFlags = turboMode | TurboBridgeProtocol.MODE_FLAG_SKIP_DUP;
+                    long[] params;
+                    if (hasPb || sendKeepAlive) {
+                        float ax = hasPb ? pbXNow : lastTurboAfX;
+                        float ay = hasPb ? pbYNow : lastTurboAfY;
+                        float abw = hasPb ? pbBwNow : lastTurboBoxW;
+                        float abh = hasPb ? pbBhNow : lastTurboBoxH;
+                        float vx = 0f, vy = 0f;
+                        if (hasPb && curLock == lastTurboAfLock && lastTurboAfNs != 0L) {
+                            long dtNs = start - lastTurboAfNs;
+                            if (dtNs >= 5_000_000L && dtNs <= 120_000_000L) {
+                                float dtSec = dtNs * 1e-9f;
+                                float instVx = (ax - lastTurboAfX) / dtSec;
+                                float instVy = (ay - lastTurboAfY) / dtSec;
+                                // Reversal-safe EMA: instant zero on stop/turn, smooth lead during panning
+                                turboVelX = (instVx * turboVelX < 0f) ? 0f : (0.45f * turboVelX + 0.55f * instVx);
+                                turboVelY = (instVy * turboVelY < 0f) ? 0f : (0.45f * turboVelY + 0.55f * instVy);
+                                vx = turboVelX;
+                                vy = turboVelY;
+                            } else {
+                                turboVelX = turboVelY = 0f;
+                            }
+                        } else if (!hasPb) {
+                            turboVelX *= 0.5f;
+                            turboVelY *= 0.5f;
+                            vx = turboVelX;
+                            vy = turboVelY;
+                        } else {
+                            turboVelX = turboVelY = 0f;
+                        }
+                        lastTurboAfX = ax;
+                        lastTurboAfY = ay;
+                        lastTurboBoxW = abw;
+                        lastTurboBoxH = abh;
+                        lastTurboAfNs = start;
+                        lastTurboAfLock = curLock;
+                        TurboBridgeProtocol.FrameHeader refHdr = latestTurboHeader;
+                        int l0w = refHdr != null && refHdr.width() >= 320
+                                ? (refHdr.mode() == TurboBridgeProtocol.MODE_L1 ? refHdr.width() * 2 : refHdr.width()) : 640;
+                        int l0h = refHdr != null && refHdr.height() >= 240
+                                ? (refHdr.mode() == TurboBridgeProtocol.MODE_L1 ? refHdr.height() * 2 : refHdr.height()) : 426;
+                        params = TurboBridgeProtocol.packPiggybackGetParams(
+                                modeWithFlags, lastMoniSeq, ax, ay, abw, abh, vx, vy, l0w, l0h,
+                                (int) ((curLock & 0x7FFFFFFFL) | 1L));
+                    } else {
+                        params = new long[]{modeWithFlags & 0xFFFFFFFFL, lastMoniSeq & 0xFFFFFFFFL};
+                    }
+
+                    long dispatchNs = System.nanoTime();
+                    var slice = app.getPtpTransport().fetchTurboHMoniFrame(
+                            target, params, Math.min(timeoutMs, 1500));
+                    long doneNs = System.nanoTime();
+                    retry.success();
+
+                    if (hasPb) {
+                        // Piggyback AF was delivered to camera inside the 0x92F0 command header
+                        // (before pixels streamed); record honest latency & update reticle!
+                        long estAckNs = Math.min(doneNs, dispatchNs + 1_000_000L);
+                        if (pbRecNow != 0L) {
+                            String report = latency.record(pbRecNow, pbQNow, dispatchNs, estAckNs);
+                            if (report != null) {
+                                app.getDiagnosticLog().info("liveview", report);
+                                android.util.Log.i("MyA1-Turbo", report);
+                            }
+                        }
+                        final float fx = pbXNow, fy = pbYNow, fvx = pbVxNow, fvy = pbVyNow;
+                        final long fl = pbLockNow;
+                        runOnUiThread(() -> {
+                            if (session != this || fl != aiPreview.lockToken()) return;
+                            float rx = fvx, ry = fvy;
+                            if (rx < 0f || ry < 0f) {
+                                RectF rect = computeDisplayedImageRect(binding.imgLiveView);
+                                cachedImageRect = rect;
+                                if (rect != null) {
+                                    rx = rect.left + fx * rect.width();
+                                    ry = rect.top + fy * rect.height();
+                                }
+                            }
+                            if (rx >= 0f && ry >= 0f) binding.focusReticle.showFocusPoint(rx, ry, true);
+                        });
+                    }
+
+                    if (slice != null && slice.header().isDup()) {
+                        // No new H_MONI VSync yet (64 B header-only reply, 0 B DMA wasted).
+                        latestTurboHeader = slice.header();
+                        turboEmptyStreak = 0;
+                        return 1;
+                    }
+                    if (slice == null || !slice.header().hasFrame()) {
+                        turboEmptyStreak++;
+                        if (turboEmptyStreak == 3 && turboMode == TurboBridgeProtocol.MODE_L0) {
+                            turboMode = TurboBridgeProtocol.MODE_L1;
+                        } else if (turboEmptyStreak >= 8) {
+                            turboActive = false;
+                            app.getDiagnosticLog().warn("liveview", "Turbo H_MONI 暂不可用，已回退原生 JPEG 取景");
+                        }
+                        return retry.emptyFrame();
+                    }
+                    turboEmptyStreak = 0;
+                    lastReceivedNs = doneNs;
+                    lastMoniSeq = slice.header().moniSeq();
+                    rememberTurboHeader(lastReceivedNs, slice.header());
+                    frames.publish(LiveFrames.Packet.ofTurbo(target, slice, start, lastReceivedNs));
+                    target = null;
+                    return 0;
+                }
+                var jpeg = app.getPtpTransport().fetchLiveViewFrame(target, timeoutMs);
+                retry.success();
+                if (jpeg == null) return retry.emptyFrame();
+                lastReceivedNs = System.nanoTime();
+                frames.publish(new LiveFrames.Packet(target,jpeg,start,lastReceivedNs));
+                target = null;
+                return 0;
+            } catch (InterruptedException stop) {
+                throw stop;
+            } catch (Exception error) {
+                if (turboActive && error instanceof com.mya1.transfer.ptp.PtpTransport.PtpResponseException pre
+                        && pre.responseCode == 0x2005) {
+                    turboActive = false;
+                    return 0;
+                }
+                return retry.failure(error);
+            } finally {
+                if (target != null) frames.release(target);
+            }
+        }
+
+        void holdWithPreview(int millis) throws InterruptedException {
+            // Never dispatch a second control command until the S1 release in finally.
+            LiveAfHold.run(millis, System::nanoTime, timeout -> {
+                if (session != this || Thread.interrupted()) throw new InterruptedException();
+                return readFrame(timeout);
+            }, Thread::sleep);
         }
 
         void readLoop() {
-            long lastHud = -1000;
+            try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY); }
+            catch (SecurityException ignored) { }
+            long lastHud = -1000, hudMax = 0;
+            boolean justReceived = false;
+            long reportStart = SystemClock.elapsedRealtime();
+            final long[] turboWaitFrameNs = new long[1];
             try {
+                probeTurbo();
                 while (session == this && app.getPtpTransport().supportsLiveViewRemote()) {
-                    // Commands arriving during a slow press must not starve the next frame.
+                    syncTracking();
+                    // AF commands always drain before HUD or next preview frame.
                     int remaining = commands.size();
                     while (session == this && remaining-- > 0) {
                         Runnable cmd = commands.poll();
@@ -339,39 +920,83 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
                         cmd.run();
                     }
                     if (session != this) break;
+                    syncTracking();
                     long now = SystemClock.elapsedRealtime();
-                    if (hudDirty || now-lastHud >= 1000) {
+                    int afWaitMs = aiPreview.afPriorityWaitMs();
+                    long hudIntervalMs = turboActive
+                            ? (afWaitMs > 0 ? 5000L : 3000L)
+                            : (afWaitMs > 0 ? 3000L : 1000L);
+                    // Refresh periodic telemetry in the gap after a JPEG, never preempting AF.
+                    if (commands.size() == 0 && (hudDirty || lastHud < 0 ||
+                            (justReceived && now-lastHud >= hudIntervalMs))) {
+                        long hudStart = System.nanoTime();
                         lastHud = now;
                         hudDirty = false;
                         try {
                             var hud = app.getPtpTransport().fetchCameraHud();
+                            if (hud != null) {
+                                var ap = hud.getFocusAreaProp();
+                                if (ap != null) cachedFocusArea = ap.currentValue;
+                                latestHud = hud;
+                            }
                             runOnUiThread(() -> {
                                 if (session != this) return;
-                                latestHud = hud;
                                 renderHud(hud);
                             });
                         } catch (Exception ignored) { }
+                        hudMax = Math.max(hudMax, System.nanoTime() - hudStart);
+                        if (commands.size() > 0) continue;
                     }
                     if (session != this) break;
-                    LiveViewBuffer target = frames.acquire();
-                    try {
-                        long start = System.nanoTime();
-                        var jpeg = app.getPtpTransport().fetchLiveViewFrame(target);
-                        if (jpeg != null) {
-                            frames.publish(new LiveFrames.Packet(target,jpeg,start,System.nanoTime()));
-                            target = null; // ownership transferred to decoder
-                        } else Thread.sleep(30);
-                    } catch (InterruptedException stop) {
-                        break;
-                    } catch (Exception error) {
-                        if (session == this) Thread.sleep(120);
-                    } finally {
-                        if (target != null) frames.release(target);
+                    if (now - reportStart >= 10000) {
+                        if (hudMax > 0 || retry.misses != 0 || retry.other != 0 || retry.empty != 0) {
+                            app.getDiagnosticLog().info("liveview", String.format(Locale.US,
+                                    "取帧 %d ms · 0x200F %d · 空帧 %d · 其他异常 %d · 计划等待 %d ms / HUD max %.2f ms",
+                                    now - reportStart, retry.misses, retry.empty, retry.other, retry.waitMs, hudMax/1e6));
+                        }
+                        hudMax = 0;
+                        retry.clearStats();
+                        reportStart = now;
+                    }
+                    int delay = readFrame(tracking.held() ? 500 : 6000);
+                    justReceived = delay == 0;
+                    if (justReceived) {
+                        if (turboActive) {
+                            // Predictive AF yield for Spot 0xD2DC (and first-lock 0x92F1): wait briefly
+                            // only when AI is nearly done so non-piggybacked commands have ~0 ms queue wait.
+                            if (commands.size() == 0 && !canPiggybackCpAf(cachedFocusArea, aiPreview.lockToken())) {
+                                int tw = aiPreview.turboAfWaitMs(turboWaitFrameNs);
+                                if (tw > 0) {
+                                    commands.awaitAfWindowFromNow(turboWaitFrameNs[0], tw);
+                                }
+                            }
+                        } else {
+                            int waitMs = aiPreview.afPriorityWaitMs();
+                            if (waitMs > 0) {
+                                // Wait for AI on this frame to emit AF before blocking USB on the next JPEG!
+                                commands.awaitAfWindow(lastReceivedNs, waitMs);
+                            }
+                        }
+                    } else {
+                        commands.awaitCommand(delay);
                     }
                 }
             } catch (InterruptedException stop) {
                 Thread.currentThread().interrupt();
             } finally {
+                boolean interrupted=Thread.interrupted();
+                if (turboActive) {
+                    try {
+                        app.getPtpTransport().sendTurboAfProposal(TurboBridgeProtocol.encodeClearProposal());
+                    } catch (Exception ignored) { }
+                }
+                for (int i=0; i<2 && tracking.held(); i++) {
+                    try { tracking.sync(0); }
+                    catch (Exception err) {
+                        app.getDiagnosticLog().warn("remote","退出时释放 S1 失败："+err.getMessage());
+                    }
+                }
+                if (interrupted) Thread.currentThread().interrupt();
                 frames.close();
             }
         }
@@ -382,56 +1007,107 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
             opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
             boolean canSample = false;
             LiveFrames.Packet previous = null;
-            try (var decoder = new LiveJpeg(message -> app.getDiagnosticLog().info("liveview",message))) {
+            try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY); }
+            catch (SecurityException ignored) { }
+            try (var hint = new DecodeHint(getApplicationContext());
+                 var decoder = new LiveJpeg(message -> app.getDiagnosticLog().info("liveview",message))) {
                 while (session == this) {
                     LiveFrames.Packet packet = frames.take();
                     if (packet == null) return;
                     int sample = canSample && !zoomed2x && aiPreview.halfPreview() ? 2 : 1;
                     if (sample == opts.inSampleSize && packet.repeats(previous)) {
                         frames.release(packet.owner());
+                        commands.signalAiDone(packet.received());
                         duplicates++;
                         continue;
                     }
                     if (previous != null) frames.release(previous.owner());
                     previous = null;
-                    var jpeg = packet.jpeg();
                     long start = System.nanoTime();
-                    opts.inSampleSize = sample;
-                    Bitmap bitmap = decoder.decode(jpeg,opts);
+                    Bitmap bitmap;
+                    if (packet.isTurbo()) {
+                        var slice = packet.turbo();
+                        var hdr = slice.header();
+                        Bitmap dst = pool.take(hdr.width(), hdr.height());
+                        if (dst == null) {
+                            dst = Bitmap.createBitmap(hdr.width(), hdr.height(), Bitmap.Config.ARGB_8888);
+                        } else {
+                            reused++;
+                        }
+                        boolean ok = TurboYuv.uyvyToBitmap(
+                                slice.data(), slice.pixelOffset(), slice.pixelLength(),
+                                hdr.width(), hdr.height(), hdr.stridePixels(), dst);
+                        bitmap = ok ? dst : null;
+                    } else {
+                        var jpeg = packet.jpeg();
+                        opts.inMutable = true;
+                        opts.inBitmap = sample==opts.inSampleSize ? pool.take(decodedWidth,decodedHeight) : null;
+                        opts.inSampleSize = sample;
+                        try {
+                            bitmap = decoder.decode(jpeg,opts);
+                            if (bitmap!=null && bitmap==opts.inBitmap) reused++;
+                        } catch (IllegalArgumentException mismatch) {
+                            if (opts.inBitmap==null) throw mismatch;
+                            opts.inBitmap = null;
+                            bitmap = decoder.decode(jpeg,opts);
+                        } finally {
+                            opts.inBitmap = null;
+                        }
+                    }
                     if (bitmap == null || session != this) {
                         frames.release(packet.owner());
                         continue;
                     }
                     previous = packet;
                     long end = System.nanoTime();
-                    aiPreview.offer(bitmap,packet.received());
-                    if (latest.getAndSet(bitmap) == null) postDisplay();
-                    if (sample==1) canSample = Math.max(bitmap.getWidth(),bitmap.getHeight())>=1024;
+                    hint.report(end-start);
+                    OpticalClock clock = optical;
+                    if (clock != null) clock.sample(bitmap, packet.requested(), packet.received(), end);
+                    LiveImage next = new LiveImage(pool,bitmap,packet.received());
+                    aiPreview.offer(next,packet.received());
+                    LiveImage dropped = latest.getAndSet(next);
+                    if (dropped==null) postDisplay();
+                    else dropped.release();
+                    if (!packet.isTurbo() && sample==1) canSample = Math.max(bitmap.getWidth(),bitmap.getHeight())>=1024;
                     if (bitmap.getWidth()!=decodedWidth || bitmap.getHeight()!=decodedHeight) {
                         decodedWidth = bitmap.getWidth();
                         decodedHeight = bitmap.getHeight();
-                        String res = bitmap.getWidth()+"×"+bitmap.getHeight()+(sample==2 ? " · 中心 AI" : "");
-                        app.getDiagnosticLog().info("liveview","实时取景 "+res+" ("+jpeg.length()+" B)");
+                        String res = packet.isTurbo()
+                                ? "TURBO " + bitmap.getWidth() + "×" + bitmap.getHeight()
+                                    + (bitmap.getWidth() <= 360 ? " · 极速" : " · 高清")
+                                : bitmap.getWidth()+"×"+bitmap.getHeight()+(sample==2 ? " · 中心 AI" : "");
+                        app.getDiagnosticLog().info("liveview","实时取景 "+res+" ("+packet.payloadBytes()+" B)");
                         runOnUiThread(() -> { if (session == this) binding.txtLiveRes.setText(res); });
                     }
                     usbNanos += packet.received()-packet.requested();
                     waitNanos += start-packet.received();
                     decodeNanos += end-start;
                     jpegTimes[measured] = end-start;
-                    jpegBytes += jpeg.length();
+                    jpegBytes += packet.payloadBytes();
                     long received = packet.received();
                     if (lastImageNs != 0) maxGapNs = Math.max(maxGapNs,received-lastImageNs);
                     if (windowStartNs == 0) windowStartNs = received;
                     lastImageNs = received;
-                    if (++measured == jpegTimes.length) {
-                        java.util.Arrays.sort(jpegTimes);
+                    int reportEvery = packet.isTurbo() ? 60 : jpegTimes.length;
+                    if (++measured == reportEvery) {
+                        java.util.Arrays.sort(jpegTimes, 0, reportEvery);
                         double fps = (measured-1)*1e9 / Math.max(1L,received-windowStartNs);
-                        app.getDiagnosticLog().info("liveview", String.format(Locale.US,
-                                "300 帧平均 · PTP %.2f ms · 等待解码 %.2f ms · JPEG %.2f ms · %.1f KiB · JPEG P50/P95 %.2f/%.2f ms · 解码输入 %.1f fps · 最大收帧间隔 %.2f ms · 累计替换 %d 帧 · 跳过重复 %d 帧",
-                                usbNanos/300e6,waitNanos/300e6,decodeNanos/300e6,jpegBytes/(300.0*1024),
-                                jpegTimes[149]/1e6,jpegTimes[284]/1e6,fps,maxGapNs/1e6,frames.replaced(),duplicates));
+                        if (packet.isTurbo()) {
+                            var h = packet.turbo().header();
+                            android.util.Log.i("MyA1-Turbo", String.format(Locale.US,
+                                    "60帧 · %.1f fps · USB %.2f ms · NEON %.2f ms · camDMA %d us (zc=%d buf=%dKB urb=%dKB) · seq=%d · inj=(r2:%d hu:%d rt:%d h10:%d)",
+                                    fps, usbNanos / (reportEvery * 1e6), decodeNanos / (reportEvery * 1e6),
+                                    h.camLastDmaUs(), h.zeroCopyDma() ? 1 : 0, h.camBufCapKb(),
+                                    app.getPtpTransport().getMaxSingleUrbKb(),
+                                    h.moniSeq(), h.afR2Inj(), h.afHuInj(), h.rtAfInj(), h.isH10Armed() ? 1 : 0));
+                        } else {
+                            app.getDiagnosticLog().info("liveview", String.format(Locale.US,
+                                    "300 帧平均 · PTP %.2f ms · 等待解码 %.2f ms · JPEG %.2f ms · %.1f KiB · JPEG P50/P95 %.2f/%.2f ms · 解码输入 %.1f fps · 最大收帧间隔 %.2f ms · 累计替换 %d 帧 · 跳过重复 %d 帧 · 复用 %d",
+                                    usbNanos/300e6,waitNanos/300e6,decodeNanos/300e6,jpegBytes/(300.0*1024),
+                                    jpegTimes[149]/1e6,jpegTimes[284]/1e6,fps,maxGapNs/1e6,frames.replaced(),duplicates,reused));
+                        }
                         windowStartNs = maxGapNs = jpegBytes = 0;
-                        usbNanos = waitNanos = decodeNanos = measured = 0;
+                        usbNanos = waitNanos = decodeNanos = measured = reused = 0;
                     }
                 }
             } catch (InterruptedException stop) {
@@ -444,9 +1120,18 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
         void postDisplay() {
             binding.imgLiveView.postOnAnimation(() -> {
                 if (session != this) return;
-                Bitmap bitmap = latest.getAndSet(null);
-                if (bitmap == null) return;
-                binding.imgLiveView.setImageBitmap(bitmap);
+                LiveImage next = latest.getAndSet(null);
+                if (next == null) return;
+                LiveImage previous = displayed;
+                binding.imgLiveView.setImageBitmap(next.image);
+                cachedImageRect = computeDisplayedImageRect(binding.imgLiveView);
+                displayed = next;
+                // Only return the previous image once its replacement has been submitted.
+                // On unsupported surfaces leave reclamation to the framework.
+                if (previous!=null && android.os.Build.VERSION.SDK_INT>=29
+                        && binding.imgLiveView.isHardwareAccelerated()) {
+                    binding.imgLiveView.getViewTreeObserver().registerFrameCommitCallback(previous::release);
+                }
                 shown++;
                 long now = SystemClock.elapsedRealtime();
                 if (now-fpsStart >= 1000) {
@@ -460,6 +1145,8 @@ public final class RemoteLiveViewActivity extends AppCompatActivity {
 
     private void renderHud(SonyRemoteControl.CameraHud hud) {
         if (hud == null) return;
+        var area = hud.getFocusAreaProp();
+        if (area != null && !allowAiTrack(session, area.currentValue)) aiPreview.unlock();
         binding.btnHudShutter.setText(hud.shutterText());
         binding.btnHudAperture.setText(hud.apertureText());
         binding.btnHudIso.setText(hud.isoText());

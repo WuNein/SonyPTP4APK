@@ -6,6 +6,7 @@ import com.mya1.transfer.ptp.SonyRemoteControl.JpegSlice;
 final class NativeJpeg {
     static { System.loadLibrary("mya1yolo"); }
     static native boolean available();
+    static native boolean preferPrime();
     private static native boolean decode(byte[] data,int offset,int length,Bitmap out,int sample);
 
     static Bitmap read(JpegSlice jpeg,int sample) {

@@ -10,6 +10,29 @@ public class LiveCommandsTest {
     private final LiveCommands queue = new LiveCommands();
     private final List<String> sent = new ArrayList<>();
 
+    @Test(timeout=2000) public void queuedSelectionSkipsRetryDelay() throws Exception {
+        tap("a");
+        queue.awaitCommand(10000);
+        drain();
+        assertEquals(Arrays.asList("a"), sent);
+    }
+
+    @Test(timeout=2000) public void selectionWakesWaitingReader() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        Thread producer = new Thread(() -> {
+            try { entered.await(); } catch (InterruptedException e) { return; }
+            tap("b");
+        });
+        producer.start();
+        synchronized (queue) {
+            entered.countDown();
+            queue.awaitCommand(10000);
+        }
+        producer.join();
+        drain();
+        assertEquals(Arrays.asList("b"), sent);
+    }
+
     private void tap(String point) {
         queue.focus(false,version -> sent.add(point));
     }
@@ -59,5 +82,48 @@ public class LiveCommandsTest {
         drain();
         assertEquals(Arrays.asList("c"),sent);
         assertNull(queue.poll());
+    }
+
+    @Test public void previousFrameCannotReleaseCurrentWindow() throws Exception {
+        long now = System.nanoTime();
+        queue.signalAiDone(now - 1);
+        queue.awaitAfWindow(now, 10);
+        assertTrue(System.nanoTime() - now >= 10_000_000L);
+    }
+
+    @Test(timeout=2000) public void afWindowWakesImmediatelyOnFocusCommand() throws Exception {
+        long seq = System.nanoTime();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            try { entered.await(); } catch (InterruptedException e) { return; }
+            tap("af");
+        });
+        worker.start();
+        boolean hasCmd;
+        synchronized (queue) {
+            entered.countDown();
+            hasCmd = queue.awaitAfWindow(seq, 5000);
+        }
+        worker.join();
+        assertTrue(hasCmd);
+        drain();
+        assertEquals(Arrays.asList("af"), sent);
+    }
+
+    @Test(timeout=2000) public void afWindowWakesImmediatelyWhenAiNeedsNoAf() throws Exception {
+        long seq = System.nanoTime();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        Thread worker = new Thread(() -> {
+            try { entered.await(); } catch (InterruptedException e) { return; }
+            queue.signalAiDone(seq);
+        });
+        worker.start();
+        boolean hasCmd;
+        synchronized (queue) {
+            entered.countDown();
+            hasCmd = queue.awaitAfWindow(seq, 5000);
+        }
+        worker.join();
+        assertFalse(hasCmd);
     }
 }

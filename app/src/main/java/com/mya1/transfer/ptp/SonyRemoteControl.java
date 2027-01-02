@@ -385,6 +385,23 @@ public final class SonyRemoteControl {
         }
     }
 
+    static int touchControl(long activeFocusArea) {
+        // On Sony A1 (ILCE-1 fw 2.00):
+        // - Spot / Expanded Spot / Tracking:Spot move directly via 0x9207/0xD2DC (AFAreaPosition).
+        // - Zone (0x0002), Tracking:Zone (0x0202), Wide (0x0001), Center (0x0003) ignore 0xD2DC;
+        //   use 0x9207/0xD2E4 (RemoteTouch) for tap-to-focus/track + D-pad 0xD2CD..0xD2D0 for zone box.
+        boolean preferRemoteTouch = (activeFocusArea == 0x0001L
+                || activeFocusArea == 0x0002L
+                || activeFocusArea == 0x0003L
+                || activeFocusArea == 0x0201L
+                || activeFocusArea == 0x0202L
+                || activeFocusArea == 0x0203L);
+
+        // Position changes must not initiate tracking or half-press the shutter.
+        return preferRemoteTouch ? SonyRemoteControl.CTRL_REMOTE_TOUCH
+                : SonyRemoteControl.CTRL_AF_AREA_POSITION;
+    }
+
     /** Packs normalized (0..1, 0..1) tap coordinates into Sony's 640x480 uint32 ((x << 16) | y). */
     public static long packTouchCoordinates(float normX, float normY) {
         int x = Math.max(0, Math.min(639, Math.round(normX * 639f)));

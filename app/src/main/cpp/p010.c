@@ -99,3 +99,97 @@ Java_com_mya1_transfer_export_Heic10BitTranscoder_convertP010(
     if (!grid) AndroidBitmap_unlockPixels(env, bitmap);
     return JNI_TRUE;
 }
+
+static inline uint8_t clamp_u8(int v) {
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+// Fast ARM64 NEON full-range BT.601 UYVY (4:2:2 packed) -> RGBA_8888 Bitmap converter.
+// Processes 8 pixels (16 UYVY bytes -> 32 RGBA bytes) per vector iteration.
+JNIEXPORT jboolean JNICALL
+Java_com_mya1_transfer_ptp_TurboYuv_uyvyToBitmapNative(
+        JNIEnv *env, jclass cls, jbyteArray uyvyArr, jint offset, jint length,
+        jint width, jint height, jint stridePixels, jobject bitmap) {
+    (void)cls;
+    if (!uyvyArr || !bitmap || width <= 0 || height <= 0 || (width & 1) != 0) return JNI_FALSE;
+    int stride = stridePixels >= width ? stridePixels : width;
+    int64_t need = (int64_t)height * (int64_t)stride * 2;
+    jsize arrLen = (*env)->GetArrayLength(env, uyvyArr);
+    if (offset < 0 || length < need || (int64_t)offset + length > arrLen) return JNI_FALSE;
+
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bitmap, &info) != 0 ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        (int)info.width != width || (int)info.height != height) {
+        return JNI_FALSE;
+    }
+
+    void *dstPixels = NULL;
+    if (AndroidBitmap_lockPixels(env, bitmap, &dstPixels) != 0) {
+        return JNI_FALSE;
+    }
+    jbyte *raw = (*env)->GetPrimitiveArrayCritical(env, uyvyArr, NULL);
+    if (!raw) {
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return JNI_FALSE;
+    }
+
+    const uint8_t *srcBase = (const uint8_t *)raw + offset;
+    uint8_t *dstBase = (uint8_t *)dstPixels;
+    const size_t srcRowBytes = (size_t)stride * 2u;
+    const size_t dstRowBytes = (size_t)info.stride;
+    const int16x8_t v128 = vdupq_n_s16(128);
+    const uint8x8_t alpha8 = vdup_n_u8(255);
+
+    for (int row = 0; row < height; ++row) {
+        const uint8_t *sp = srcBase + (size_t)row * srcRowBytes;
+        uint8_t *dp = dstBase + (size_t)row * dstRowBytes;
+        int x = 0;
+        for (; x + 8 <= width; x += 8) {
+            // 16 bytes = U0 Y0 V0 Y1 U2 Y2 V2 Y3 U4 Y4 V4 Y5 U6 Y6 V6 Y7
+            // vld4_u8 -> val[0]={U0,U2,U4,U6}, val[1]={Y0,Y2,Y4,Y6}, val[2]={V0,V2,V4,V6}, val[3]={Y1,Y3,Y5,Y7}
+            uint8x8x2_t pairs = vld2_u8(sp + (size_t)x * 2u);
+            // pairs.val[0] = {U0, V0, U2, V2, U4, V4, U6, V6}
+            // pairs.val[1] = {Y0, Y1, Y2, Y3, Y4, Y5, Y6, Y7}
+            uint8x8_t u_dup = vtrn1_u8(pairs.val[0], pairs.val[0]); // {U0,U0,U2,U2,U4,U4,U6,U6}
+            uint8x8_t v_dup = vtrn2_u8(pairs.val[0], pairs.val[0]); // {V0,V0,V2,V2,V4,V4,V6,V6}
+
+            int16x8_t y16 = vreinterpretq_s16_u16(vmovl_u8(pairs.val[1]));
+            int16x8_t u16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u_dup)), v128);
+            int16x8_t v16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v_dup)), v128);
+
+            // Full-range BT.601 fixed-point (shift 6 -> scale 64):
+            // R = Y + (90*V + 32)>>6
+            // G = Y - (22*U + 46*V + 32)>>6
+            // B = Y + (113*U + 32)>>6
+            int16x8_t y64 = vaddq_s16(vshlq_n_s16(y16, 6), vdupq_n_s16(32));
+            int16x8_t r64 = vmlaq_n_s16(y64, v16, 90);
+            int16x8_t g64 = vmlsq_n_s16(vmlsq_n_s16(y64, u16, 22), v16, 46);
+            int16x8_t b64 = vmlaq_n_s16(y64, u16, 113);
+
+            uint8x8x4_t rgba;
+            rgba.val[0] = vqmovun_s16(vshrq_n_s16(r64, 6));
+            rgba.val[1] = vqmovun_s16(vshrq_n_s16(g64, 6));
+            rgba.val[2] = vqmovun_s16(vshrq_n_s16(b64, 6));
+            rgba.val[3] = alpha8;
+            vst4_u8(dp + (size_t)x * 4u, rgba);
+        }
+        for (; x < width; x += 2) {
+            const uint8_t *p = sp + (size_t)x * 2u;
+            int u = (int)p[0] - 128;
+            int y0 = (int)p[1];
+            int v = (int)p[2] - 128;
+            int y1 = (int)p[3];
+            int ro = (359 * v + 128) >> 8;
+            int go = (88 * u + 183 * v + 128) >> 8;
+            int bo = (454 * u + 128) >> 8;
+            uint8_t *q = dp + (size_t)x * 4u;
+            q[0] = clamp_u8(y0 + ro); q[1] = clamp_u8(y0 - go); q[2] = clamp_u8(y0 + bo); q[3] = 255;
+            q[4] = clamp_u8(y1 + ro); q[5] = clamp_u8(y1 - go); q[6] = clamp_u8(y1 + bo); q[7] = 255;
+        }
+    }
+
+    (*env)->ReleasePrimitiveArrayCritical(env, uyvyArr, raw, JNI_ABORT);
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return JNI_TRUE;
+}

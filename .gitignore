@@ -32,8 +32,10 @@ Thumbs.db
 
 # Generated local NPU models & scratch outputs
 app/src/npu/assets/*.onnx
+app/src/yoloe/assets/*.onnx
 .npu/
 runs/
 release/npu-demo/
 
 __pycache__/
+firmware/

@@ -12,6 +12,16 @@ import java.nio.ByteOrder;
 
 public final class SonyRemoteControlTest {
 
+    @Test public void spotOnlyMovesThePointAndWideModesKeepRemoteTouch() {
+        for (int tracking : new int[]{0, 0x200}) {
+            for (int area = 1; area <= 7; area++) {
+                assertEquals(area <= 3 ? 0xD2E4 : 0xD2DC,
+                        SonyRemoteControl.touchControl(tracking | area));
+            }
+        }
+        assertEquals(0xD2DC, SonyRemoteControl.touchControl(0));
+    }
+
     @Test
     public void formatsSonyExposureValuesCleanly() {
         assertEquals("F1.4", SonyRemoteControl.formatAperture(140));

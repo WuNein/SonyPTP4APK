@@ -28,13 +28,16 @@
   - Stage 2：后台流式拉取原片并用 Android 10+ 硬件 GPU `ImageDecoder`（宽色域 + 整数降采样）无卡顿升级高清图；遇手机硬解不支持的 4:2:2 HEIF 优雅保留预览并支持一键无损导出。
 - **高帧率照片墙**：RAW+HEIF 共享缩略图去重、48 MiB 缩略图 + 160 MiB 预览图有界 LRU 磁盘缓存、LIFO 离屏自动取消队列。
 
-### 3. 全屏实时取景与遥控拍摄（Sony PC Remote）
+### 3. 全屏实时取景、遥控拍摄与可选 USB Turbo 加速（Sony PC Remote）
 - 支持 Sony A1 原生 `1024×680` Live View 实时监看、1×/2× 对焦放大、横竖屏切换。
 - 实时读取与修改 **快门 / 光圈 / ISO / 曝光补偿 / 对焦模式 / 对焦区域**，以及电量与录像状态显示。
 - 支持 **点按对焦与区域对焦**：
   - 点对焦（Spot S/M/L / 扩展点）通过 `0x9207 / 0xD2DC` 直接移动对焦框；
-  - 区域 / 广域 / 跟踪模式通过 `0x9207 / 0xD2E4` 触发触屏对焦与跟踪，并提供一键 **`↺ 对焦回中`**（`0xD2E5`）。
+  - 区域 / 广域 / 跟踪模式通过 `0x9207 / 0xD2E4` 触发触屏对焦与原厂跟踪，并提供一键 **`↺ 对焦回中`**（`0xD2E5`）。
 - 支持半按对焦 (`AF-ON`)、快门释放 (`S1+S2`) 与视频录启停 (`REC`)，拍摄返回照片墙自动刷新。
+- **可选 Sony A1 USB Turbo AF 桥接（`0x92F0 / 0x92F1`）**：配合开启了 `USB高速跟焦` 的 `Sony-A1-Plugin` 相机插件时自动启用，零回退影响原厂机身：
+  - `0x92F0` 直读相机 `H_MONI` `640×426` UYVY（`600 KiB` 单 URB + NEON 硬件色彩转换，实测 **77–90 fps**，端到端解码与传输大幅提速）；
+  - 通过 `0x92F0` 顺路夹带与 `0x92F1` 异步直写 CP `H8/H9/H10`，在 **跟踪: 广域** 下点击目标可先以 `0xD2E4` 拉起原厂 120 Hz 跟踪框，再由手机 NPU 实时纠偏并在漂移/丢失时重锚定。
 
 ### 4. Material 3 横竖屏自适应界面
 - **横屏沉浸式宽屏布局**：自动隐藏状态栏并延伸至挖孔全面屏边缘，左侧 `NavigationRailView` + 快捷工具轨、右侧竖排格式筛选与多选轨，中间 5 列照片墙与 3:2 大图预览享有 **100% 纵向可视空间**。
@@ -82,9 +85,11 @@ Windows PowerShell 也提供了快捷脚本 `build.ps1`（自动兼容本地 `.t
 app/src/main/java/com/mya1/transfer/
 ├── MyA1Application.java          # 全局单例与 USB 物理拔线监听
 ├── ptp/
-│   ├── PtpTransport.java         # USB Host PTP/MTP + Sony SDIO/RemoteTransfer 引擎
+│   ├── PtpTransport.java         # USB Host PTP/MTP + Sony SDIO/RemoteTransfer + Turbo URB 引擎
 │   ├── SonyRemoteProtocol.java   # 0x1001 DeviceInfo 与 0x923B/0x923C 编解码
 │   ├── SonyRemoteControl.java    # Live View (0xFFFFC002) 与 0x9209/0x9205/0x9207 控制编解码
+│   ├── TurboBridgeProtocol.java  # 可选 0x92F0/0x92F1 相机侧高速取景与 AF 提议协议
+│   ├── TurboYuv.java             # NEON UYVY -> ARGB_8888 转换桥接
 │   ├── SonyCameraProfiles.java   # Sony 机身 VID/PID 识别配置
 │   ├── CameraStorageParser.java  # MTP 对象解析与 .HIF/RAW+HEIF 配对
 │   ├── CameraItem.java           # 照片/视频/卡槽数据模型

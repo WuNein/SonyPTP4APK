@@ -8,16 +8,26 @@
 # ]
 # ///
 import os
+import sys
 from pathlib import Path
-import onnx
-from ultralytics import YOLO
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / ".npu" / "ultralytics_cfg"))
+
+import onnx
+from ultralytics import YOLO
+from ultralytics.utils import SETTINGS
+
 ASSETS = ROOT / "app/src/npu/assets"
+SETTINGS["datasets_dir"] = str(ROOT / ".npu" / "datasets")
 
 
 def input_size(name):
-    return (320, 480) if name == "center_s" else (448, 640)
+    if name == "center_s":
+        return (320, 480)
+    if name in ("yolo26l_960_qnn", "head_l_960"):
+        return (640, 960)
+    return (448, 640)
 
 
 def prepare_android(path, name="yolo26n_qnn"):
@@ -32,7 +42,7 @@ def prepare_android(path, name="yolo26n_qnn"):
     for tensor, expected in [(model.graph.input[0], [1, h, w, 3]),
                              (model.graph.output[0], [1, 84, (h//32)*(w//32)*21])]:
         t = tensor.type.tensor_type
-        dtype = onnx.TensorProto.UINT8 if name in ("head_s", "center_s") and tensor.name == "images" else onnx.TensorProto.FLOAT
+        dtype = onnx.TensorProto.UINT8 if name in ("head_s", "center_s", "head_l_960") and tensor.name == "images" else onnx.TensorProto.FLOAT
         if t.elem_type != dtype or [d.dim_value for d in t.shape.dim] != expected:
             raise ValueError(f"Unexpected tensor {tensor.name}")
     if model.graph.input[0].name != "images" or model.graph.output[0].name != "output0":
@@ -106,21 +116,23 @@ def export_variant(name):
         applied = True
         return original(path, *args, **kwargs)
 
-    standard = name in ("yolo26n_qnn", "yolo26s_qnn")
+    standard = name in ("yolo26n_qnn", "yolo26s_qnn", "yolo26l_960_qnn")
     factory = original if standard else mixed
     checkpoint = {"head_m": "yolo26m.pt", "head_s": "yolo26s.pt", "center_s": "yolo26s.pt",
-                  "yolo26s_qnn": "yolo26s.pt"}.get(name, "yolo26n.pt")
+                  "yolo26s_qnn": "yolo26s.pt", "yolo26l_960_qnn": "yolo26l.pt",
+                  "head_l_960": "yolo26l.pt"}.get(name, "yolo26n.pt")
     import onnxruntime.quantization as oq
     quantize = oq.quantize
 
     def quantize_model(source, output, *args, **kwargs):
         quantize(source, output, *args, **kwargs)
-        if name in ("head_s", "center_s"):
+        if name in ("head_s", "center_s", "head_l_960"):
             use_rgb_bytes(output)
 
     with patch.object(qnn, "get_qnn_qdq_config", factory), patch.object(oq, "quantize", quantize_model):
+        calib_data = "coco128.yaml" if name in ("yolo26l_960_qnn", "head_l_960") else "coco8.yaml"
         path = YOLO(checkpoint).export(format="qnn", name="79", imgsz=input_size(name),
-                                         quantize="w8a16", data="coco8.yaml")
+                                         quantize="w8a16", data=calib_data)
     if not applied and not standard:
         raise RuntimeError("The mixed-precision config was not applied")
     prepare_android(path, name)
@@ -130,5 +142,6 @@ if __name__ == "__main__":
     work = ROOT / ".npu"
     work.mkdir(exist_ok=True)
     os.chdir(work)
-    for variant in ("head", "head_s", "center_s", "head_m", "yolo26n_qnn", "yolo26s_qnn", "lite4"):
+    variants = sys.argv[1:] or ("head_s", "head_l_960")
+    for variant in variants:
         export_variant(variant)

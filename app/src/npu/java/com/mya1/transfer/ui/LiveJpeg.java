@@ -2,7 +2,6 @@ package com.mya1.transfer.ui;
 
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.os.Build;
 import com.mya1.transfer.ptp.SonyRemoteControl.JpegSlice;
 import java.util.function.Consumer;
 
@@ -17,7 +16,12 @@ final class LiveJpeg implements AutoCloseable {
     private int warmup;
     private String name;
 
-    LiveJpeg(Consumer<String> log) { this.log=log; }
+    LiveJpeg(Consumer<String> log) {
+        this.log=log;
+        try {
+            if (NativeJpeg.preferPrime()) log.accept("JPEG CPU 6-7");
+        } catch (LinkageError ignored) { }
+    }
 
     Bitmap decode(JpegSlice jpeg, BitmapFactory.Options opts) throws InterruptedException {
         int size=opts.inSampleSize;
@@ -26,8 +30,7 @@ final class LiveJpeg implements AutoCloseable {
             close();
             sample=size;
             format=h;
-            boolean eligible=h!=null && h.width()==1024 && h.height()==680 && (size==1 || size==2)
-                    && "OPD2413".equals(Build.MODEL) && "SM8750P".equals(Build.SOC_MODEL);
+            boolean eligible=h!=null && h.width()==1024 && h.height()==680 && (size==1 || size==2);
             if (eligible) {
                 try {
                     if (h.interval()==0) direct=NativeJpeg.available();

@@ -9,7 +9,7 @@ import static org.junit.Assert.*;
 
 public class ClipBpeTest {
     private ClipBpe loadTokenizer() throws Exception {
-        try (InputStream raw = new FileInputStream("src/npu/assets/clip_bpe.bin");
+        try (InputStream raw = new FileInputStream("src/yoloe/assets/clip_bpe.bin");
              InputStream gz = new GZIPInputStream(raw)) {
             return new ClipBpe(gz);
         }

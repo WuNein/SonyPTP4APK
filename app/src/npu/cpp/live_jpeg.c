@@ -1,5 +1,18 @@
+#define _GNU_SOURCE
+#include <sched.h>
 #include <jni.h>
 #include <android/bitmap.h>
+
+JNIEXPORT jboolean JNICALL
+Java_com_mya1_transfer_ui_NativeJpeg_preferPrime(JNIEnv *env, jclass cls) {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed)) return JNI_FALSE;
+    if (!CPU_ISSET(6, &allowed) || !CPU_ISSET(7, &allowed)) return JNI_FALSE;
+    CPU_ZERO(&allowed);
+    CPU_SET(6, &allowed);
+    CPU_SET(7, &allowed);
+    return sched_setaffinity(0, sizeof(allowed), &allowed) == 0;
+}
 
 #ifdef MYA1_JPEG
 #include <stdio.h>

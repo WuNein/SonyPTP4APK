@@ -3,6 +3,7 @@ package com.mya1.transfer.ui;
 import android.content.Context;
 import android.graphics.*;
 import android.system.Os;
+import android.util.Log;
 import java.nio.channels.FileChannel;
 import java.nio.*;
 import java.util.*;
@@ -23,12 +24,11 @@ final class Yolo26 implements AutoCloseable {
     private int count;
     private long pre, run, post;
     private final Tracks tracks;
-    private final boolean center;
     private final boolean openVocab;
+    private final String reprtaVariant;
     private final int totalClasses;
     private final int iw, ih;
     private final Bitmap scaled;
-    private static native boolean centerRgb(Bitmap image, ByteBuffer input);
     private final Canvas canvas;
     private final Paint filter = new Paint(Paint.FILTER_BITMAP_FLAG);
     static { System.loadLibrary("mya1yolo"); }
@@ -36,9 +36,11 @@ final class Yolo26 implements AutoCloseable {
     private static native long startHelper();
     private static native void stopHelper(long handle);
     private long helper;
-    private static native boolean resize(Bitmap image, ByteBuffer input, long helper, boolean bytes, float sw, float sh);
+    private static native boolean resize(Bitmap image, ByteBuffer input, long helper, boolean bytes,
+                                         int iw, int ih, float sw, float sh);
     private static native int filterHead(FloatBuffer output, FloatBuffer candidates, float threshold);
-    private static native int filterHeadN(FloatBuffer output, FloatBuffer candidates, float threshold, int totalClasses, int activeClasses);
+    private static native int filterHeadN(FloatBuffer output, FloatBuffer candidates, float threshold,
+                                          int totalClasses, int activeClasses);
     private static FloatBuffer allocate(int n) {
         return ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
     }
@@ -62,17 +64,8 @@ final class Yolo26 implements AutoCloseable {
 
     Yolo26(Context context, String file) throws Exception {
         appContext = context.getApplicationContext();
-        center = file.equals("center_s.onnx");
-        openVocab = file.equals("yoloe26s_qnn.onnx");
-        totalClasses = openVocab ? ClipBpe.MAX_PROMPTS : 80;
-        tracks = new Tracks(openVocab ? .28f : .4f);
-        iw = center ? 480 : 640;
-        ih = center ? 320 : 448;
-        int anchors = (iw / 32) * (ih / 32) * 21;
-        head = allocate((4 + totalClasses) * anchors);
-        candidates = allocate(6 * anchors);
-        scaled = Bitmap.createBitmap(iw, ih, Bitmap.Config.ARGB_8888);
-        canvas = new Canvas(scaled);
+        reprtaVariant = "yoloe26l";
+
         String dir = context.getApplicationInfo().nativeLibraryDir;
         Os.setenv("ADSP_LIBRARY_PATH", dir + ";/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp;/dsp", true);
         OrtEnvironment env = OrtEnvironment.getEnvironment();
@@ -83,16 +76,34 @@ final class Yolo26 implements AutoCloseable {
             opts.addConfigEntry("session.disable_cpu_ep_fallback", "1");
             HashMap<String, String> qnn = new HashMap<>();
             qnn.put("backend_path", dir + "/libQnnHtp.so");
-            qnn.put("htp_performance_mode",
-                    (center || openVocab || file.equals("head_s.onnx")) ? "burst" : "sustained_high_performance");
+            boolean burst = file.startsWith("yoloe") || file.equals("head_s.onnx")
+                    || file.contains("_960");
+            qnn.put("htp_performance_mode", burst ? "burst" : "sustained_high_performance");
             opts.addQnn(qnn);
             // Read the uncompressed APK entry directly, avoiding a model-sized Java copy.
             var model = stream.getChannel().map(FileChannel.MapMode.READ_ONLY,
                     asset.getStartOffset(), asset.getLength());
             session = created = env.createSession(model, opts);
+
+            TensorInfo imgInfo = (TensorInfo) session.getInputInfo().get("images").getInfo();
+            long[] inShape = imgInfo.getShape();
+            ih = (int) inShape[1];
+            iw = (int) inShape[2];
+            bytes = imgInfo.type == OnnxJavaType.UINT8;
+
+            openVocab = session.getInputInfo().containsKey("tpe");
+            TensorInfo outInfo = (TensorInfo) session.getOutputInfo().get("output0").getInfo();
+            long[] outShape = outInfo.getShape();
+            totalClasses = (int) outShape[1] - 4;
+            int anchors = (int) outShape[2];
+
+            tracks = new Tracks(openVocab ? .28f : .4f);
+            head = allocate((4 + totalClasses) * anchors);
+            candidates = allocate(6 * anchors);
+            scaled = Bitmap.createBitmap(iw, ih, Bitmap.Config.ARGB_8888);
+            canvas = new Canvas(scaled);
+
             output = OnnxTensor.createTensor(env, head, new long[]{1, 4 + totalClasses, anchors});
-            bytes = ((TensorInfo) session.getInputInfo().get("images").getInfo()).type == OnnxJavaType.UINT8;
-            if (center && !bytes) throw new IllegalStateException("中心模型需要 UINT8 输入");
             rgb = ByteBuffer.allocateDirect(iw * ih * 3 * (bytes ? 1 : 4)).order(ByteOrder.nativeOrder());
             input = OnnxTensor.createTensor(env, rgb, new long[]{1, ih, iw, 3},
                     bytes ? OnnxJavaType.UINT8 : OnnxJavaType.FLOAT);
@@ -111,7 +122,10 @@ final class Yolo26 implements AutoCloseable {
                 inputs = Collections.singletonMap("images", input);
             }
             outputs = Collections.singletonMap("output0", output);
-            if (file.equals("head_s.onnx") || openVocab) helper = startHelper();
+            helper = startHelper();
+            Log.i("MyA1-NPU", String.format(Locale.US,
+                    "Loaded %s: %dx%d %s classes=%d anchors=%d openVocab=%b",
+                    file, iw, ih, bytes ? "UINT8" : "FLOAT", totalClasses, anchors, openVocab));
         } catch (Exception | LinkageError e) {
             if (created != null) created.close();
             opts.close();
@@ -127,7 +141,7 @@ final class Yolo26 implements AutoCloseable {
     boolean syncPrompts(List<String> prompts) throws Exception {
         if (!openVocab || prompts == null || prompts.isEmpty()) return false;
         if (prompts.equals(currentPrompts)) return false;
-        lastEncodeMs = YoloeTextEncoder.get(appContext).encodeInto(prompts, tpeBuf);
+        lastEncodeMs = YoloeTextEncoder.get(appContext).encodeInto(reprtaVariant, prompts, tpeBuf);
         currentPrompts = new ArrayList<>(prompts);
         activeClasses = Math.min(prompts.size(), ClipBpe.MAX_PROMPTS);
         activeLabels = currentPrompts.subList(0, activeClasses).toArray(new String[0]);
@@ -146,16 +160,14 @@ final class Yolo26 implements AutoCloseable {
         }
         long begin = System.nanoTime();
         int w = src.getWidth(), h = src.getHeight();
-        // Keep the whole image for display. Only the model loses the outer ~3% per side.
-        float scale = center ? Math.min(512f / w, (320f * 16 / 15) / h) : Math.min(640f / w, 448f / h);
+        float scale = Math.min((float) iw / w, (float) ih / h);
         float sw = w * scale, sh = h * scale;
-        boolean direct = center
-                ? scale == 1f && w % 2 == 0 && h % 2 == 0 && centerRgb(src, rgb)
-                : resize(src, rgb, helper, bytes, sw, sh);
+        boolean direct = resize(src, rgb, helper, bytes, iw, ih, sw, sh);
         if (!direct) {
             canvas.drawColor(Color.rgb(114, 114, 114));
-            canvas.drawBitmap(src, null, new RectF((iw - sw) / 2, (ih - sh) / 2, (iw + sw) / 2, (ih + sh) / 2), filter);
-            if (!(center ? centerRgb(scaled, rgb) : resize(scaled, rgb, helper, bytes, iw, ih)))
+            canvas.drawBitmap(src, null,
+                    new RectF((iw - sw) / 2, (ih - sh) / 2, (iw + sw) / 2, (ih + sh) / 2), filter);
+            if (!resize(scaled, rgb, helper, bytes, iw, ih, iw, ih))
                 throw new IllegalStateException("无法读取 RGBA 位图");
         }
         if (obsolete.getAsBoolean()) return null;
@@ -173,7 +185,7 @@ final class Yolo26 implements AutoCloseable {
                 run += (long) (ms * 1e6);
                 post += System.nanoTime() - start - (long) (ms * 1e6);
                 if (count == 128) {
-                    android.util.Log.i("MyA1-NPU", "mean pre/run/post ms: "
+                    Log.i("MyA1-NPU", "mean pre/run/post ms: "
                             + pre / 120e6 + " " + run / 120e6 + " " + post / 120e6);
                 }
             }
